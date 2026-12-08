@@ -1,0 +1,53 @@
+{
+  "mode": "offline_controls",
+  "variant": "legacy_nodes",
+  "probes": {
+    "read_sqlite_catalog": {
+      "success": true,
+      "rows_returned": 48,
+      "error_code": null,
+      "truncated": null
+    },
+    "over_limit": {
+      "success": true,
+      "rows_returned": 800,
+      "error_code": null,
+      "truncated": null
+    },
+    "cycle": {
+      "ordered_ids": [
+        1,
+        2
+      ]
+    },
+    "simple_route": {
+      "mock_model_calls": 7,
+      "operations": [
+        "intent",
+        "classify",
+        "semantic",
+        "sql_generation",
+        "review",
+        "reflection",
+        "answer"
+      ],
+      "trace_nodes": [
+        "detect_intent",
+        "classify",
+        "semantic",
+        "schema",
+        "sql_gen",
+        "sql_review",
+        "self_reflection",
+        "validate",
+        "execute",
+        "answer"
+      ],
+      "rows": [
+        {
+          "n": 2000
+        }
+      ]
+    }
+  }
+}

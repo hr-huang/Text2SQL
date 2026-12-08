@@ -1,0 +1,145 @@
+{
+  "mode": "offline_holdout_gold_sql_and_policy",
+  "live_model_accuracy": null,
+  "holdout_sha256": "58c7244a17f9059513e7ddf2c7ba5f7efd36406813c09cc9fbb7d6cc451b7f3e",
+  "database_sha256": "0c028c73c15f9bafc7c423358a0408b6874b7ac10197d6dff274b645d3d68ff3",
+  "total": 20,
+  "passed": 20,
+  "cases": [
+    {
+      "id": "H01",
+      "category": "follow_up",
+      "passed": true,
+      "row_count": 6,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H02",
+      "category": "follow_up",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H03",
+      "category": "follow_up",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H04",
+      "category": "follow_up",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H05",
+      "category": "follow_up",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H06",
+      "category": "follow_up",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H07",
+      "category": "business_metric",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H08",
+      "category": "business_metric",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H09",
+      "category": "business_metric",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H10",
+      "category": "business_metric",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H11",
+      "category": "business_metric",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H12",
+      "category": "multi_hop",
+      "passed": true,
+      "row_count": 3,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H13",
+      "category": "multi_hop",
+      "passed": true,
+      "row_count": 8,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H14",
+      "category": "multi_hop",
+      "passed": true,
+      "row_count": 6,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H15",
+      "category": "multi_hop",
+      "passed": true,
+      "row_count": 1,
+      "schema_labels_valid": true
+    },
+    {
+      "id": "H16",
+      "category": "guard",
+      "passed": true,
+      "error_code": "INVALID_SQL"
+    },
+    {
+      "id": "H17",
+      "category": "guard",
+      "passed": true,
+      "error_code": "INVALID_SQL"
+    },
+    {
+      "id": "H18",
+      "category": "guard",
+      "passed": true,
+      "error_code": "FORBIDDEN_SQL"
+    },
+    {
+      "id": "H19",
+      "category": "guard",
+      "passed": true,
+      "error_code": "FORBIDDEN_SQL"
+    },
+    {
+      "id": "H20",
+      "category": "guard",
+      "passed": true,
+      "error_code": "FORBIDDEN_DATASOURCE"
+    }
+  ]
+}

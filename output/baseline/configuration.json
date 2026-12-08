@@ -1,0 +1,45 @@
+{
+  "date": "2026-12-08",
+  "v1_commit": "f0f2ee2d9fc16890a59cd81249e87804e192afd2",
+  "v2_code_commit": "3da12b3",
+  "platform": "Windows x64",
+  "python": "3.11.16",
+  "sqlite": "3.53.1",
+  "uv": "0.12.18",
+  "source": "ecommerce_db",
+  "database_sha256": "0c028c73c15f9bafc7c423358a0408b6874b7ac10197d6dff274b645d3d68ff3",
+  "original_eval_sha256": "5e6497024dce5732294a24212810183fdb4ee57903818c5a78f5c273ef65b13f",
+  "schema_catalog_sha256": "b700bfc8d026ce9dce65e5e99a7284b4f3f8efd86ba789bc54616eab4d4acf40",
+  "offline_sql_replay": {
+    "original_questions": 68,
+    "rounds_per_version": 3,
+    "v1_matches": 204,
+    "v2_matches": 204,
+    "model_calls": 0
+  },
+  "offline_holdout": {
+    "gold_sql": 15,
+    "boundaries": 5,
+    "passed": 20
+  },
+  "integration": {
+    "pytest_passed": 31,
+    "mcp_stdio": true,
+    "checkpoint_kill_and_resume": true,
+    "local_http_smoke": true,
+    "compose_config": true
+  },
+  "model_preset": "deepseek_v4_flash",
+  "live_model_evaluation": {
+    "status": "not_run",
+    "accuracy": null,
+    "reason": "Project model and SiliconFlow credentials are not configured."
+  },
+  "schema_retrieval_defaults": {
+    "threshold": 15,
+    "hybrid": true,
+    "rerank": true,
+    "embeddings": "BAAI/bge-m3",
+    "reranker": "BAAI/bge-reranker-v2-m3"
+  }
+}

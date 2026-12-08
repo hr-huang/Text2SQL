@@ -1,0 +1,49 @@
+{
+  "mode": "offline_controls",
+  "variant": "conditional_review",
+  "probes": {
+    "read_sqlite_catalog": {
+      "success": false,
+      "rows_returned": 0,
+      "error_code": "FORBIDDEN_SQL",
+      "truncated": false
+    },
+    "over_limit": {
+      "success": true,
+      "rows_returned": 500,
+      "error_code": null,
+      "truncated": true
+    },
+    "cycle": {
+      "error_code": "DEPENDENCY_FAILED"
+    },
+    "simple_route": {
+      "mock_model_calls": 6,
+      "operations": [
+        "intent",
+        "classify",
+        "semantic",
+        "sql_generation",
+        "reflection",
+        "answer"
+      ],
+      "trace_nodes": [
+        "context",
+        "detect_intent",
+        "classify",
+        "semantic",
+        "schema",
+        "sql_gen",
+        "validate",
+        "self_reflection",
+        "execute",
+        "answer"
+      ],
+      "rows": [
+        {
+          "n": 2000
+        }
+      ]
+    }
+  }
+}

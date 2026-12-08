@@ -1,0 +1,45 @@
+{
+  "date": "2026-12-08",
+  "target": "local FastAPI, Redis worker and SQLite with deterministic Graph",
+  "os": "Windows with Redis in WSL",
+  "redis_version": "7.4.2",
+  "locust_version": "2.48.0",
+  "requested_duration_seconds": 15,
+  "users": 4,
+  "spawn_rate": 4,
+  "worker_concurrency": 2,
+  "fixture_node_delay_seconds": 0.2,
+  "status_poll_seconds": 0.1,
+  "measurements": [
+    {
+      "type": "POST",
+      "name": "/api/tasks",
+      "requests": 28,
+      "failures": 0,
+      "mean_ms": 182.8068,
+      "p50_ms": 150,
+      "p95_ms": 310,
+      "requests_per_second": 3.1547
+    },
+    {
+      "type": "GET",
+      "name": "/api/tasks/{task_id}",
+      "requests": 167,
+      "failures": 0,
+      "mean_ms": 45.0024,
+      "p50_ms": 33,
+      "p95_ms": 62,
+      "requests_per_second": 18.8154
+    },
+    {
+      "type": "TASK",
+      "name": "submit to terminal",
+      "requests": 28,
+      "failures": 0,
+      "mean_ms": 1229.3214,
+      "p50_ms": 1200,
+      "p95_ms": 2200,
+      "requests_per_second": 3.1547
+    }
+  ]
+}

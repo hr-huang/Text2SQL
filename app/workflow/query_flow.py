@@ -7,19 +7,22 @@ from sqlglot import exp
 
 from app.core.errors import ServiceError
 
-ROUTE_VARIANTS = ("legacy_nodes", "no_reflection", "conditional_review", "optimized")
+ROUTE_VARIANTS = ("legacy_nodes", "no_reflection", "conditional_review", "optimized", "simple_optimized")
 
 
 def route_variant(state: dict) -> str:
-    variant = state.get("route_variant") or os.getenv("TEXT2SQL_ROUTE_VARIANT", "optimized")
+    variant = state.get("route_variant") or os.getenv("TEXT2SQL_ROUTE_VARIANT", "simple_optimized")
     if variant not in ROUTE_VARIANTS:
         raise ServiceError("INVALID_CONFIG", "未知的 Review / Reflection 路由配置。")
     return variant
 
 
 def review_reason(state: dict) -> str | None:
-    if route_variant(state) in {"legacy_nodes", "no_reflection"}:
+    variant = route_variant(state)
+    if variant in {"legacy_nodes", "no_reflection"}:
         return "configured_always"
+    if variant == "simple_optimized" and state.get("complexity") != "simple":
+        return "medium_or_complex"
     if state.get("complexity") == "complex":
         return "complex_query"
     sql = state.get("validated_sql")
@@ -35,5 +38,8 @@ def review_reason(state: dict) -> str | None:
     return None
 
 
-def uses_reflection(state: dict) -> bool:
-    return route_variant(state) in {"legacy_nodes", "conditional_review"}
+def uses_reflection(state: dict, *, subquery: bool = False) -> bool:
+    variant = route_variant(state)
+    return variant in {"legacy_nodes", "conditional_review"} or (
+        variant == "simple_optimized" and not subquery and state.get("complexity") != "simple"
+    )

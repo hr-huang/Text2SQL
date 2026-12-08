@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -14,6 +15,15 @@ def main() -> None:
         from app.workflow.graph import compile_graph
         from app.workflow.state_helpers import create_initial_state
 
+        original_init = LLMService.__init__
+
+        def configure_provider(self):
+            original_init(self)
+            thinking = os.getenv("LLM_THINKING", "disabled")
+            if "deepseek" in self.model.lower() and thinking in {"enabled", "disabled"}:
+                self.extra_body["thinking"] = {"type": thinking}
+
+        LLMService.__init__ = configure_provider
         if len(sys.argv) > 2 and sys.argv[2] == "warm":
             SchemaService()
         graph = compile_graph()
@@ -50,7 +60,7 @@ def main() -> None:
             ) if key in result}
             print(json.dumps({"result": result}, ensure_ascii=False, default=str), flush=True)
         except Exception as exc:
-            print(json.dumps({"error": type(exc).__name__}), flush=True)
+            print(json.dumps({"error": type(exc).__name__, "status": getattr(exc, "status_code", None)}), flush=True)
 
 
 if __name__ == "__main__":

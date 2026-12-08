@@ -268,14 +268,18 @@ function beginProgress(){
   const card=$1('progressCard');
   card.style.display='block';card.style.maxHeight='700px';card.style.opacity='1';card.style.marginBottom='';
   $1('warnList').replaceChildren();$1('costWarn').textContent='0';
+  setTaskProgress('正在获取任务');
 }
 
+function setTaskProgress(text){$1('taskProgress').textContent=text}
+
 async function jsonRequest(url, options){
-  const response=await fetch(url,options);
+  const response=await fetch(url,{cache:'no-store',...options});
   if(!response.ok){
     const payload=await response.json().catch(()=>({}));
     const error=new Error(payload.error?.message||`请求失败 (${response.status})`);
     error.code=payload.error?.code;
+    error.status=response.status;
     throw error;
   }
   return response;
@@ -284,7 +288,7 @@ async function jsonRequest(url, options){
 async function readEvents(response, onEvent){
   const reader=response.body.getReader();
   const decoder=new TextDecoder();
-  let buffer='';
+  let buffer='', id='', data=[];
   try{
     while(true){
       const {done,value}=await reader.read();
@@ -292,8 +296,14 @@ async function readEvents(response, onEvent){
       buffer+=decoder.decode(value,{stream:true});
       const lines=buffer.split('\n');
       buffer=lines.pop();
-      for(const line of lines){
-        if(line.startsWith('data:'))onEvent(JSON.parse(line.slice(5)));
+      for(const raw of lines){
+        const line=raw.replace(/\r$/,'');
+        if(line.startsWith('id:'))id=line.slice(3).trim();
+        else if(line.startsWith('data:'))data.push(line.slice(5).trimStart());
+        else if(!line&&data.length){
+          onEvent(id,JSON.parse(data.join('\n')));
+          data=[];
+        }
       }
     }
   }finally{reader.releaseLock()}
@@ -323,21 +333,49 @@ function showResult(result){
   $1('costCalls').textContent=result.usage?.calls||0;
 }
 
-async function restoreTask(taskId){
+async function trackTask(taskId, initialTask){
   const url=API+'/tasks/'+encodeURIComponent(taskId);
-  let task=await (await jsonRequest(url)).json();
-  if(task.recoverable)task=await (await jsonRequest(url+'/resume',{method:'POST'})).json();
-  if(task.status==='RUNNING'){
-    await readEvents(await jsonRequest(url+'/events'), event=>{
-      if(event.type==='node_finished'&&event.payload?.node)nodeEvent(event.payload.node);
-    });
-    task=await (await jsonRequest(url)).json();
+  let task=initialTask, after='0', retryDelay=250, terminalSeen=false;
+  while(true){
+    try{
+      task??=await (await jsonRequest(url)).json();
+      if(task.recoverable)task=await (await jsonRequest(url+'/resume',{method:'POST'})).json();
+      if(task.status==='PENDING')setTaskProgress(task.dispatch_error?.message||'等待执行');
+      else if(task.status==='RUNNING')setTaskProgress('正在执行');
+      const events=await jsonRequest(`${url}/events?after=${after}`);
+      await readEvents(events, (id,event)=>{
+        after=id;
+        retryDelay=250;
+        if(event.type==='task_started')setTaskProgress('正在执行');
+        if(event.type==='task_dispatch_failed')setTaskProgress('任务已保存，等待重新调度');
+        if(event.type==='task_retry_scheduled')setTaskProgress('等待重试');
+        if(event.type==='task_succeeded'||event.type==='task_failed')terminalSeen=true;
+        if((event.type==='node_started'||event.type==='node_finished')&&event.payload?.node){
+          nodeEvent(event.payload.node);
+        }
+      });
+      task=await (await jsonRequest(url)).json();
+      if(terminalSeen&&(task.status==='SUCCEEDED'||task.status==='FAILED')){
+        sessionStorage.removeItem(taskKey());
+        if(task.status==='SUCCEEDED'){
+          setTaskProgress('查询已完成');
+          showResult(task.result);
+        }else{
+          setTaskProgress('查询失败');
+          addMsg(task.error?.message||'查询失败。');
+        }
+        return;
+      }
+      if(task.recoverable)continue;
+    }catch(error){
+      if(error.status===404)sessionStorage.removeItem(taskKey());
+      if(!(error instanceof TypeError)&&!(error.status>=500))throw error;
+      task=null;
+    }
+    setTaskProgress('连接中断，正在重新订阅');
+    await new Promise(resolve=>setTimeout(resolve,retryDelay));
+    retryDelay=Math.min(5000,retryDelay*2);
   }
-  if(task.status==='SUCCEEDED')showResult(task.result);
-  else if(task.recoverable)throw new Error('任务已中断，刷新页面可恢复。');
-  else if(task.status==='FAILED')addMsg(task.error?.message||'查询失败。');
-  else throw new Error('连接已中断，刷新页面可继续查看任务。');
-  sessionStorage.removeItem(taskKey());
 }
 
 async function ask(q){
@@ -346,9 +384,13 @@ async function ask(q){
   if(!q)$1('qInput').value='';
   addMsg(question,true);beginProgress();
   try{
-    const send=()=>jsonRequest(API+'/text2sql/stream',{
+    setTaskProgress('正在提交');
+    const idempotencyKey=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>
+      byte.toString(16).padStart(2,'0')).join('');
+    const send=()=>jsonRequest(API+'/tasks',{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({question,datasource_id:ds,session_id:sessionStorage.getItem(sessionKey())})
+      body:JSON.stringify({question,datasource_id:ds,session_id:sessionStorage.getItem(sessionKey()),
+        idempotency_key:idempotencyKey})
     });
     let response;
     try{response=await send()}
@@ -357,25 +399,13 @@ async function ask(q){
       sessionStorage.removeItem(sessionKey());
       response=await send();
     }
-    let ended=false;
-    await readEvents(response,event=>{
-      if(event.type==='start'){
-        sessionStorage.setItem(sessionKey(),event.session_id);
-        sessionStorage.setItem(taskKey(),event.task_id);
-      }else if(event.type==='node'&&event.node){nodeEvent(event.node)}
-      else if(event.type==='done'){ended=true;showResult(event.result)}
-      else if(event.type==='error'){ended=true;addMsg(event.error?.message||'查询失败。')}
-    });
-    if(ended)sessionStorage.removeItem(taskKey());
-    else {
-      const taskId=sessionStorage.getItem(taskKey());
-      if(taskId)await restoreTask(taskId);
-      else throw new Error('未收到任务编号。');
-    }
+    const task=await response.json();
+    sessionStorage.setItem(sessionKey(),task.session_id);
+    sessionStorage.setItem(taskKey(),task.task_id);
+    await trackTask(task.task_id,task);
   }catch(error){
-    const waiting=sessionStorage.getItem(taskKey());
-    if(waiting)await restoreTask(waiting).catch(()=>addMsg(error.message));
-    else addMsg(error.message);
+    setTaskProgress('无法查看任务');
+    addMsg(error.message);
   }finally{setBusy(false)}
 }
 
@@ -455,12 +485,20 @@ function renderChart(rows){
   },200);
 }
 
-(async function ping(){try{const r=await fetch('/health');if(r.ok){$1('dot').className='status-dot online';$1('statusLabel').textContent='ONLINE'}}catch(e){$1('dot').className='status-dot';$1('dot').style.background='var(--red)';$1('statusLabel').textContent='OFFLINE'};setTimeout(ping,30000)})();
+(async function ping(){
+  try{
+    const response=await fetch('/health');
+    if(response.ok&&!busy)setBusy(false);
+  }catch{
+    if(!busy){$1('dot').className='status-dot';$1('statusLabel').textContent='OFFLINE'}
+  }
+  setTimeout(ping,30000);
+})();
 loadSchema();
 
 if(sessionStorage.getItem(taskKey())){
   beginProgress();
-  restoreTask(sessionStorage.getItem(taskKey()))
-    .catch(error=>addMsg(error.message))
+  trackTask(sessionStorage.getItem(taskKey()))
+    .catch(error=>{setTaskProgress('无法查看任务');addMsg(error.message)})
     .finally(()=>setBusy(false));
 }

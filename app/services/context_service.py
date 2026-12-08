@@ -8,7 +8,8 @@ import re
 from app.services.llm_service import LLMService
 
 FOLLOW_UP = re.compile(
-    r"^(它们?|他们|她们|这些|那些|上述|以上|刚才|同样|换成|改成|那|再看|只看|其中)|"
+    r"^(它们?|他们|她们|这些|那些|上述|以上|刚才|同样|换成|改成|那|再看|只看|其中|"
+    r"(?:这[一两几]|该)(?:地区|区域|渠道|个客户|客户|类商品|品类|商品|批订单|订单|组|指标))|"
     r"(呢|又是多少)([？?。！!\s]*)$"
 )
 ENTITY_LABELS = {"name", "product", "category", "region", "customer", "supplier", "shipper"}

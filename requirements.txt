@@ -6,6 +6,7 @@ aiosqlite==0.22.1
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
+async-timeout==5.0.1 ; python_full_version < '3.11.3'
 attrs==26.1.0
 bcrypt==5.1.0
 build==1.6.1
@@ -95,6 +96,7 @@ python-multipart==0.0.34
 pywin32==312 ; sys_platform == 'win32'
 pyyaml==6.0.4
 rank-bm25==0.2.2
+redis==7.4.1
 referencing==0.37.0
 requests==2.34.2
 requests-oauthlib==2.0.0

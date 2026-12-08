@@ -3,8 +3,13 @@
 ```mermaid
 flowchart TD
     B[原有 Web 前端] --> API[FastAPI HTTP 与 SSE]
-    API --> T[会话与任务执行器]
-    T <--> RT[(SQLite 会话、任务与事件)]
+    API <-->|状态与事件| RT[(SQLite 会话、任务与事件)]
+    API -->|Redis 模式提交任务 ID| Q[(Redis Streams)]
+    Q -->|消费组| W[单 Worker]
+    W <-->|认领与补发| RT
+    W --> T[任务执行器]
+    API -->|直连模式| T
+    T -->|进度与结果| RT
     T --> G[LangGraph]
     G <--> CP[(SQLite Checkpoint)]
     G --> C[追问补全与意图分类]
@@ -34,11 +39,17 @@ flowchart TD
 | `task_id` | 一次查询或追问，作为 LangGraph 的 `thread_id` |
 | `trace_id` | 对应一次任务，用于串联模型、工具、节点耗时和错误类型 |
 
-`runtime.db` 持久化 `sessions`、`messages`、`tasks` 和 `task_events`。`checkpoints.db` 由 LangGraph SQLite saver 管理。运行目录按单进程占用，旧进程退出后，新进程会把遗留的运行中任务标为 `INTERRUPTED`。
+`runtime.db` 持久化 `sessions`、`messages`、`tasks` 和 `task_events`。`checkpoints.db` 由 LangGraph SQLite saver 管理。单个执行进程持有运行目录的排他锁。直连模式由 API 持锁，重启后将遗留的运行任务标为 `INTERRUPTED`，浏览器可请求恢复。Redis 模式由 Worker 持锁，重启后主动恢复未完成任务。
 
 恢复时继续使用原 `task_id`。存在 Checkpoint 时，从已持久化状态续跑。进程在节点内部退出时，该节点可能重新执行。复杂编排作为一个 Graph 节点持久化，因此恢复粒度是整个编排节点。已持久化终态会直接返回。成功回复及终态事件在同一事务内写入，数据库约束保证每个任务只有一条成功回复。
 
-`GET /api/tasks/{task_id}` 查询状态，`GET /api/tasks/{task_id}/events` 回放事件，可传 `Last-Event-ID`，`POST /api/tasks/{task_id}/resume` 恢复。三个接口均使用同一浏览器凭证。兼容的 `POST /api/text2sql` 和 `POST /api/text2sql/stream` 仍可直接提交查询。
+前端以 `POST /api/tasks` 提交任务，通过 `GET /api/tasks/{task_id}/events` 订阅流程，通过 `GET /api/tasks/{task_id}` 获取结果。当前连接恢复时发送最近一个已读事件序号。页面刷新后重新回放，重建可视化进度。服务端支持 `Last-Event-ID` 或 `after`。`POST /api/tasks/{task_id}/resume` 可恢复仍处于 `INTERRUPTED` 的直连任务。各接口使用同一浏览器凭证。旧版文本和流式入口依然可用。
+
+## Redis 投递和恢复
+
+API 先提交 SQLite 中的 `PENDING` 记录，再尝试向 Redis 写入任务 ID。Worker 用消费组读取，条件更新 SQLite 状态完成认领。任务终态和应答先写入 SQLite，再 ACK 对应的队列记录。补发时 Worker 检查 SQLite 记录和 Redis 消息是否仍存在，使用退避重试。若 Worker 被杀死，替代实例获取排他锁后从 SQLite 恢复运行中的任务，并接手消费组的未确认消息。运行中遇到 Redis 短暂故障时，已认领任务仍可写入 SQLite。
+
+Compose 使用 `appendfsync everysec`，意外退出时可能丢失约一秒的尚未刷盘写入。Worker 可从 SQLite 重建投递。若进程退出发生在节点内且该节点的 Checkpoint 尚未提交，该节点及其模型请求可能重跑。Redis 消费按至少一次投递设计，最终应答写入由 SQLite 事务和唯一约束保护。
 
 ## SQL 执行和上下文
 
@@ -59,5 +70,3 @@ uv run --no-sync python scripts/mcp_demo.py
 | --- | --- | --- |
 | `get_schema` | `datasource_id`、可选 `table_names` | 拿到授权表的字段、类型、关系和 Schema 版本 |
 | `execute_readonly_sql` | `datasource_id`、`sql`、可选 `max_rows` | 返回有界行、截断标记和结构化错误 |
-
-Redis Streams 的实施条件是通过 P0 的真实模型回归。当前运行采用单机 FastAPI 与 SQLite。

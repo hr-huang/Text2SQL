@@ -64,6 +64,6 @@ uv run --no-sync python scripts/run_evaluation.py --v1-checkout ..\Text2SQL-v1 -
 
 消融时另外测试 `legacy_nodes`、`no_reflection` 和 `conditional_review`。同一模型、数据、黄金 SQL 和 Schema 配置分别运行冷、热两组。按需设置 `RAG_BUSINESS_METRICS=1` 比较业务词典的效果。
 
-## 待验证
+## 真实评测与 Redis
 
-项目当前缺少可用的 LLM 和 SiliconFlow 凭据。实际模型准确率、Token、端到端耗时、混合检索召回增益和模型 Bad Case 等待真实评测。Redis Streams 的实施取决于 P0 模型回归验收。
+真实 DeepSeek 首轮对照、简单题消融、独立留出集和中断原因见 [真实模型评测](LIVE_EVAL.md)。Redis Streams 的断线回放、异常恢复和提交吞吐见 [Redis 验收](REDIS_TESTS.md)。

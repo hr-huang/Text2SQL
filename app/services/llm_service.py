@@ -16,6 +16,12 @@ from app.core.run_scope import current_scope, time_left
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
+PROVIDER_BLOCKS = {
+    401: ("MODEL_AUTH_FAILED", "模型服务拒绝了当前凭据。"),
+    402: ("MODEL_BALANCE_EXHAUSTED", "模型服务额度不足。"),
+    403: ("MODEL_AUTH_FAILED", "当前凭据没有模型访问权限。"),
+}
+
 
 @lru_cache(maxsize=8)
 def _client(api_key: str, base_url: str | None, proxy: str) -> OpenAI:
@@ -35,9 +41,12 @@ class LLMService:
         self.client = _client(api_key, base_url, proxy)
 
         self.extra_body = {}
-        if os.getenv("LLM_THINKING") == "enabled" and "deepseek" in self.model.lower():
-            self.extra_body["thinking"] = {"type": "enabled"}
-            self.extra_body["reasoning_effort"] = os.getenv("LLM_REASONING_EFFORT", "medium")
+        if "deepseek" in self.model.lower():
+            thinking = os.getenv("LLM_THINKING", "disabled")
+            if thinking in {"enabled", "disabled"}:
+                self.extra_body["thinking"] = {"type": thinking}
+            if thinking == "enabled":
+                self.extra_body["reasoning_effort"] = os.getenv("LLM_REASONING_EFFORT", "medium")
 
     def _completion(self, system_prompt: str, user_prompt: str, **options):
         kwargs = {
@@ -67,7 +76,10 @@ class LLMService:
                 time_left(timeout)
                 return response.choices[0].message
             except (APIConnectionError, APIStatusError) as exc:
-                status = getattr(exc, "status_code", 0)
+                status = getattr(exc, "status_code", 0) or 0
+                if status in PROVIDER_BLOCKS:
+                    error, message = PROVIDER_BLOCKS[status]
+                    raise ServiceError(error, message) from None
                 retry = isinstance(exc, APIConnectionError) or status in (408, 429) or status >= 500
                 error = "MODEL_UNAVAILABLE" if retry else "MODEL_REQUEST_FAILED"
             except Exception as exc:

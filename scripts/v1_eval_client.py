@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 from app.core.errors import ServiceError
+from app.services.llm_service import PROVIDER_BLOCKS
 
 
 class V1Graph:
@@ -21,6 +22,8 @@ class V1Graph:
             raise ServiceError("LEGACY_EXIT", "V1 评测子进程退出。")
         reply = json.loads(line)
         if reply.get("error"):
+            if reply.get("status") in PROVIDER_BLOCKS:
+                raise ServiceError(*PROVIDER_BLOCKS[reply["status"]])
             raise ServiceError("LEGACY_GRAPH_ERROR", "V1 Graph 执行失败。")
         return reply["result"]
 

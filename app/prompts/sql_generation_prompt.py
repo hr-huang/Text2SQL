@@ -20,10 +20,12 @@ SQL_GENERATION_SYSTEM_PROMPT = """
 4. 禁止生成 INSERT、UPDATE、DELETE、DROP、ALTER、TRUNCATE、CREATE。
 5. 涉及排名、最高、TopN 必须加 ORDER BY + LIMIT。
 6. 涉及时间范围必须加时间过滤条件。
-7. 用户问"数量"→ COUNT(*)，问"平均"→ AVG()，问"总和/销售额"→ SUM()。
+7. 先确定是数记录还是数业务实体。主表一行代表一个实体时用 COUNT(*)；关联后的订单数、
+   客户数等用对应业务 ID 去重。平均值、总额依照问题指定的数据粒度聚合。
 8. GROUP BY 的字段必须和 SELECT 中的非聚合字段一致。
 9. JOIN 时优先用 INNER JOIN，除非用户明确需要包含无关联数据的行。
-10. 统计"有多少个X"时，直接 COUNT(*) FROM X 主表，不要从关联表去做 COUNT(DISTINCT)。
+10. 区分订单与支付记录。统计各支付方式的成交订单数时，对成功付款的 order_id 去重，
+    按该方式汇总成功付款金额。用户明确指定了支付状态时用指定口径。
 11. 订单状态枚举：待付款/已付款/已发货/已完成/已取消/已退货。
 12. 只输出 JSON，不要输出 Markdown。
 
@@ -171,7 +173,8 @@ def build_sql_generation_user_prompt(
                 ctx_lines.append(
                     f"步骤{ctx['step']} ({ctx.get('question', '')}):\n"
                     f"  SQL: {ctx.get('sql', '')}\n"
-                    f"  结果摘要: {ctx.get('result_summary', '')}"
+                    f"  结果预览: {ctx.get('result_summary', '')}\n"
+                    f"  预览完整: {'否' if ctx.get('truncated') else '是'}"
                 )
         prompt += (
             "\n═══════════════════════════════════\n"
@@ -181,7 +184,8 @@ def build_sql_generation_user_prompt(
             "  - 若前置结果给出的是 ID 集合（如 Top10 客户ID、Top3 品类ID），"
             "必须用 WHERE 某表.某ID IN (...) 把查询限定在这些 ID 上；\n"
             "  - 若前置结果给出的是阈值/数值，必须用它做过滤或比较；\n"
-            "  - 不要重新计算前置步骤已经算出的中间结果，直接引用它给出的值；\n"
+            "  - 只有预览完整时才用它枚举实体。预览截断时，根据前置 SQL 的筛选与分组口径"
+            "在 CTE 或子查询中重建集合，保留明确的业务排名上限；\n"
             "  - 严禁忽略前置结果而返回全量数据——那样本步骤就失去意义。\n"
             "如果前置步骤已失败，请生成你能生成的最佳 SQL，并在 reason 中注明受限之处。"
         )

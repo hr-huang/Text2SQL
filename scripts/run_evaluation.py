@@ -69,7 +69,7 @@ def get_current_preset() -> str:
 
 def run_eval_set(
     questions, graph, force_decompose: bool = False, *, judge_preset: str | None = None,
-    include_rows: bool = False, route_variant: str = "optimized",
+    include_rows: bool = False, route_variant: str = "optimized", progress: bool = True,
 ):
     """Exercise one model and configuration, recording task-specific traces."""
     from app.core.run_scope import TaskScope, use_scope
@@ -79,7 +79,8 @@ def run_eval_set(
     results = []
     aggregate = Counter()
     for i, q in enumerate(questions):
-        print(f"  [{i+1}/{len(questions)}] {q['id']} {q['question'][:40]}...", end=" ", flush=True)
+        if progress:
+            print(f"  [{i+1}/{len(questions)}] {q['id']} {q['question'][:40]}...", end=" ", flush=True)
         state = create_initial_state("eval", q["question"], "ecommerce_db", force_decompose=force_decompose)
         state["route_variant"] = route_variant
         events = []
@@ -160,7 +161,8 @@ def run_eval_set(
             "task_usage": usage, "events": events, "schema_coverage": coverage(q, trace),
             "prior_turn_usage": prior_usage,
         })
-        print("PASS" if match else "FAIL", flush=True)
+        if progress:
+            print("PASS" if match else "FAIL", flush=True)
     passed = sum(result["match"] for result in results)
     durations = [result["elapsed"] for result in results]
     p95 = quantiles(durations, n=100, method="inclusive")[94] if len(durations) > 1 else durations[0]
@@ -524,7 +526,7 @@ def main():
     parser.add_argument("--offline", action="store_true", help="直接回放 68 道黄金 SQL，不启动模型")
     parser.add_argument("--output", type=Path, help="离线回放 JSON 路径")
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--route-variant", choices=ROUTE_VARIANTS, default="optimized")
+    parser.add_argument("--route-variant", choices=ROUTE_VARIANTS, default="simple_optimized")
     parser.add_argument("--schema-mode", choices=("full", "configured"), default="configured")
     parser.add_argument("--cache", choices=("cold", "warm"), default="warm")
     parser.add_argument("--judge-preset", choices=ALL_PRESETS, help="仅用于规则判分失败的复杂题")

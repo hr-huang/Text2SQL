@@ -10,7 +10,7 @@ from app.nodes.sql_validation_node import sql_validation_node
 from app.nodes.sql_execution_node import sql_execution_node
 from app.nodes.sql_repair_node import sql_repair_node
 from app.schemas.state import Text2SQLState
-from app.services.context_service import compact_json, context_budget, preview_rows
+from app.services.context_service import compact_json, context_budget, estimate_tokens, preview_rows
 from app.services.db_service import REPAIRABLE_SQL_ERRORS
 from app.services.llm_service import LLMService
 from app.workflow.query_flow import review_reason, uses_reflection
@@ -68,13 +68,28 @@ def _run_step(state: Text2SQLState) -> Text2SQLState:
         state["execution_error"] = state["sql_validation_error"]
         state["execution_error_code"] = state.get("sql_validation_error_code")
     else:
-        if uses_reflection(state):
+        if uses_reflection(state, subquery=True):
             run("self_reflection", self_reflection_node)
         run("execute", sql_execution_node)
 
     if state.get("execution_error_code") in REPAIRABLE_SQL_ERRORS:
         run("sql_repair", sql_repair_node)
     return state
+
+
+def _dependency_context(dependency: dict, budget: int) -> dict:
+    sql = dependency.get("sql") or ""
+    context = {"step": dependency["sub_id"], "question": dependency["question"][:60]}
+    if estimate_tokens(compact_json(sql)) <= max(0, budget - 310):
+        context["sql"] = sql
+    remaining = budget - estimate_tokens(compact_json(context)) - 85
+    preview = preview_rows(dependency["rows"], remaining, truncated=dependency["truncated"])
+    context["truncated"] = preview["truncated"]
+    context["result_summary"] = compact_json(preview)
+    if estimate_tokens(compact_json(context)) > budget:
+        preview = preview_rows(dependency["rows"], 0, truncated=True)
+        context.update(truncated=True, result_summary=compact_json(preview))
+    return context
 
 
 def orchestrator_node(state: Text2SQLState) -> dict:
@@ -92,16 +107,7 @@ def orchestrator_node(state: Text2SQLState) -> dict:
             }
             continue
         budget = context_budget() // max(1, len(dependencies))
-        previous = [
-            {
-                "step": dep["sub_id"], "question": dep["question"][:200],
-                "sql": (dep.get("sql") or "")[:350],
-                "result_summary": compact_json(preview_rows(
-                    dep["rows"], max(128, budget - 800), truncated=dep["truncated"],
-                )),
-            }
-            for dep in dependencies
-        ]
+        previous = [_dependency_context(dep, budget) for dep in dependencies]
         result = _run_step({
             **state, "question": step["question"], "context_from_previous": previous,
             "debug_trace": [],

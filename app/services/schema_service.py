@@ -84,7 +84,7 @@ class SchemaService:
         self._rerank_model = os.getenv("SILICONFLOW_RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
         self._sf_timeout = float(os.getenv("SILICONFLOW_TIMEOUT", "60"))
         self._index_version = hashlib.sha256(
-            f"{datasource_id}:{snapshot.version}:{self._emb_model}:{self._rerank_model}:{self._sf_base}:v2".encode()
+            f"{datasource_id}:{snapshot.version}:{self._index_provider()}:v2".encode()
         ).hexdigest()
         self._chroma_path = str(Path(os.getenv("TEXT2SQL_CHROMA_DIR", "chroma_data")) / self._index_version)
 
@@ -92,7 +92,7 @@ class SchemaService:
         self._sf_configured = bool(self._sf_key) and not self._sf_key.startswith("sk-your_")
 
         self._embedding_available = (
-            self._sf_configured and len(self.catalog["tables"]) > self._rag_threshold
+            self._has_embeddings() and len(self.catalog["tables"]) > self._rag_threshold
             and os.getenv("RAG_MODE", "configured") != "full"
         )
 
@@ -129,6 +129,12 @@ class SchemaService:
                 self._col_coll = None
                 self._bm25_tables = None
                 self._bm25_cols = None
+
+    def _index_provider(self) -> str:
+        return f"{self._emb_model}:{self._rerank_model}:{self._sf_base}"
+
+    def _has_embeddings(self) -> bool:
+        return self._sf_configured
 
     # ══════════════════════════════════════════════════════════════
     # Cache hash
@@ -409,16 +415,15 @@ class SchemaService:
             self._build_index()
             return
 
-        # Rebuild text caches from loaded catalog (texts themselves not persisted,
-        # but are deterministic given the catalog).
-        for table in self.catalog["tables"]:
-            self._table_text_cache[table["table_name"]] = (
-                f"表 {table['table_name']}: " + table.get("description", "")
-            )
-            for col in table.get("columns", []):
-                self._col_text_cache[f"{table['table_name']}.{col['column_name']}"] = (
-                    f"字段 {table['table_name']}.{col['column_name']}"
-                )
+        # Rerank exactly the indexed documents on both a cold build and a warm load.
+        self._table_text_cache = {
+            key.removeprefix("t_"): document
+            for key, document in zip(self._bm25_table_ids, self._bm25_table_docs, strict=True)
+        }
+        self._col_text_cache = {
+            key.removeprefix("c_"): document
+            for key, document in zip(self._bm25_col_ids, self._bm25_col_docs, strict=True)
+        }
 
     def _persist_bm25(self):
         """Persist BM25 to disk after _build_index."""
@@ -447,6 +452,8 @@ class SchemaService:
         metrics: list[str] | None = None,
         dimensions: list[str] | None = None,
         filters: dict[str, Any] | None = None,
+        *,
+        include_rankings: bool = False,
     ) -> dict[str, Any]:
         """RAG: hybrid vector + BM25 → RRF → rerank → schema."""
         # 兜底：未配置 SF 或表过少 → 全量返回
@@ -456,7 +463,7 @@ class SchemaService:
         self.get_all_schema(datasource_id)
 
         try:
-            return {**self._hybrid_search(question), "schema_version": self.schema_version,
+            return {**self._hybrid_search(question, include_rankings=include_rankings), "schema_version": self.schema_version,
                     "retrieval_mode": "hybrid" if self._hybrid_enabled else "vector"}
         except ServiceError:
             raise
@@ -464,7 +471,7 @@ class SchemaService:
             # 任何阶段失败 → 降级到全量
             return {**self.build_all_candidate_schema(datasource_id), "retrieval_mode": "full_fallback"}
 
-    def _hybrid_search(self, question: str) -> dict[str, Any]:
+    def _hybrid_search(self, question: str, *, include_rankings: bool = False) -> dict[str, Any]:
         # ── Vector recall (table-level + column-level) ──
         question_vec = self._embed(question)
         table_results = self._table_coll.query(
@@ -572,8 +579,16 @@ class SchemaService:
             and r["right_table"] in top_table_names
         ]
 
-        return {
+        result = {
             "candidate_tables": candidate_tables,
             "candidate_columns": candidate_columns,
             "candidate_relationships": filtered_relationships,
         }
+        if include_rankings:
+            result["table_rankings"] = {
+                "vector": vector_table_ranks,
+                "bm25": bm25_table_ranks,
+                "rrf_top_20": [name for name, _ in top_table_candidates],
+                "rerank_top_12": [top_table_candidates[idx][0] for idx, _ in reranked],
+            }
+        return result

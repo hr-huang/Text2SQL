@@ -5,7 +5,7 @@ from app.services.schema_service import SchemaService
 
 
 def schema_retrieval_node(state: Text2SQLState) -> dict:
-    schema_service = SchemaService()
+    schema_service = SchemaService(state["datasource_id"])
 
     result = schema_service.search_relevant_schema(
         datasource_id=state["datasource_id"],
@@ -15,8 +15,4 @@ def schema_retrieval_node(state: Text2SQLState) -> dict:
         filters=state.get("filters", {}),
     )
 
-    return {
-        "candidate_tables": result["candidate_tables"],
-        "candidate_columns": result["candidate_columns"],
-        "candidate_relationships": result.get("candidate_relationships", []),
-    }
+    return result

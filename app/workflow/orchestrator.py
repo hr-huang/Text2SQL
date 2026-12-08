@@ -1,226 +1,138 @@
-"""orchestrator — 复杂问题编排执行，复用所有 graph 节点（含 Review & Repair Agent）"""
+"""Serial query orchestration with dependency checks and one repair per step."""
 
-import json
-
+from app.core.errors import ServiceError
 from app.nodes.schema_retrieval_node import schema_retrieval_node
 from app.nodes.semantic_parse_node import semantic_parse_node
+from app.nodes.self_reflection_node import self_reflection_node
 from app.nodes.sql_generation_node import sql_generation_node
 from app.nodes.sql_review_node import sql_review_node
 from app.nodes.sql_validation_node import sql_validation_node
 from app.nodes.sql_execution_node import sql_execution_node
 from app.nodes.sql_repair_node import sql_repair_node
 from app.schemas.state import Text2SQLState
+from app.services.context_service import compact_json, context_budget, preview_rows
+from app.services.db_service import REPAIRABLE_SQL_ERRORS
 from app.services.llm_service import LLMService
-
-# ── Merge prompt ──
+from app.workflow.query_flow import review_reason, uses_reflection
+from app.workflow.trace_wrapper import traced
 
 MERGE_SYSTEM_PROMPT = """
-你是数据分析师。用户问了一个复杂问题，系统拆成了多个子问题并执行。
-现在汇总所有子问题结果，用自然语言回答用户的原始问题。
-要求：清晰完整、数据具体、失败步骤如实说明。输出 JSON：{"answer":"...","confidence":0.0}
+你是数据分析师。根据已执行子查询的结果回答原问题。说明失败的步骤和预览截断情况，
+只使用已给出的数据。输出 JSON：{"answer":"...","confidence":0.0}
 """
 
 
-#: merge 时每个子问题最多把多少行实际数据喂给 LLM
-MERGE_ROW_PREVIEW = 30
-
-
-def _build_merge_user_prompt(original_question: str, sub_results: list[dict]) -> str:
-    steps_text = []
-    for i, r in enumerate(sub_results, 1):
-        rows = r.get("rows") or []
-        status = "OK" if not r.get("error") else f"FAIL: {r['error']}"
-        # 必须带上实际数据——只给行数的话 LLM 无法回答"是哪些/分别是多少"类问题
-        preview = json.dumps(rows[:MERGE_ROW_PREVIEW], ensure_ascii=False)
-        truncated = (
-            f"\n  (共 {len(rows)} 行，以上为前 {MERGE_ROW_PREVIEW} 行)"
-            if len(rows) > MERGE_ROW_PREVIEW else ""
-        )
-        steps_text.append(
-            f"Step{i}: {r['question']}\n"
-            f"  SQL: {r.get('sql','N/A')}\n"
-            f"  Status: {status}\n"
-            f"  Rows: {len(rows)}\n"
-            f"  Data: {preview}{truncated}"
-        )
-    return (
-        f"Original: {original_question}\n\nResults:\n"
-        + "\n\n".join(steps_text)
-        + "\n\nSummarize. 用上面 Data 里的真实数据回答，不要说'无法列出'。"
-    )
-
-
-#: 传给下一个子问题的前序结果行数上限（覆盖 Top10/Top20 场景）
-CONTEXT_ROW_PREVIEW = 20
-
-
 def _topological_sort(sub_questions: list[dict]) -> list[dict]:
-    sorted_list = []
-    remaining = list(sub_questions)
-    resolved: set[int] = set()
-    while remaining:
-        ready = [q for q in remaining if all(d in resolved for d in q.get("depends_on", []))]
+    if not isinstance(sub_questions, list) or len(sub_questions) > 12:
+        raise ServiceError("DEPENDENCY_FAILED", "拆解步骤数量或格式无效。")
+    ids = set()
+    for step in sub_questions:
+        if not isinstance(step, dict) or type(step.get("id")) is not int or step["id"] in ids:
+            raise ServiceError("DEPENDENCY_FAILED", "子查询的步骤编号无效或重复。")
+        if not isinstance(step.get("question"), str) or not step["question"].strip():
+            raise ServiceError("DEPENDENCY_FAILED", "子查询的步骤问题为空。")
+        ids.add(step["id"])
+    for step in sub_questions:
+        dependencies = step.get("depends_on", [])
+        if not isinstance(dependencies, list) or any(type(dep) is not int or dep not in ids for dep in dependencies):
+            raise ServiceError("DEPENDENCY_FAILED", "子查询引用了不存在的步骤依赖。")
+
+    pending = list(sub_questions)
+    ordered = []
+    resolved = set()
+    while pending:
+        ready = [step for step in pending if set(step.get("depends_on", [])) <= resolved]
         if not ready:
-            sorted_list.extend(remaining)
-            break
-        for q in ready:
-            sorted_list.append(q)
-            resolved.add(q["id"])
-            remaining.remove(q)
-    return sorted_list
+            raise ServiceError("DEPENDENCY_FAILED", "子查询的步骤依赖存在环。")
+        for step in ready:
+            ordered.append(step)
+            resolved.add(step["id"])
+            pending.remove(step)
+    return ordered
+
+
+def _run_step(state: Text2SQLState) -> Text2SQLState:
+    def run(name, fn):
+        state.update(traced(name)(fn)(state))
+
+    for name, node in (
+        ("semantic", semantic_parse_node), ("schema", schema_retrieval_node),
+        ("sql_gen", sql_generation_node), ("validate", sql_validation_node),
+    ):
+        run(name, node)
+
+    if not state.get("sql_validation_error") and review_reason(state):
+        run("sql_review", sql_review_node)
+        run("validate_review", sql_validation_node)
+    if state.get("sql_validation_error"):
+        state["execution_error"] = state["sql_validation_error"]
+        state["execution_error_code"] = state.get("sql_validation_error_code")
+    else:
+        if uses_reflection(state):
+            run("self_reflection", self_reflection_node)
+        run("execute", sql_execution_node)
+
+    if state.get("execution_error_code") in REPAIRABLE_SQL_ERRORS:
+        run("sql_repair", sql_repair_node)
+    return state
 
 
 def orchestrator_node(state: Text2SQLState) -> dict:
-    sub_questions = state.get("sub_questions", [])
-    if not sub_questions:
-        return {}
-
-    llm = LLMService()
-    sorted_questions = _topological_sort(sub_questions)
-    sub_results: list[dict] = []
-    context_entries: list[dict] = []
-    failed_steps: set[int] = set()
-
-    for sub_q in sorted_questions:
-        # 依赖的前置步骤失败 → 本步直接跳过，不执行也不浪费 LLM 调用
-        failed_deps = set(sub_q.get("depends_on", [])) & failed_steps
-        if failed_deps:
-            sub_results.append({
-                "sub_id": sub_q["id"],
-                "question": sub_q["question"],
-                "sql": None,
-                "rows": [],
-                "error": f"前置步骤 {sorted(failed_deps)} 失败，跳过",
-            })
+    ordered = _topological_sort(state.get("sub_questions", []))
+    sub_results: dict[int, dict] = {}
+    traces = list(state.get("debug_trace", []))
+    for step in ordered:
+        number = step["id"]
+        dependencies = [sub_results[dep] for dep in step.get("depends_on", [])]
+        failed = [dep["sub_id"] for dep in dependencies if dep.get("error")]
+        if failed:
+            sub_results[number] = {
+                "sub_id": number, "question": step["question"], "sql": None, "rows": [],
+                "error": f"前置步骤 {failed} 失败。", "error_code": "DEPENDENCY_FAILED",
+            }
             continue
-
-        # ═══ 复用 graph 节点——和简单路径完全一致 ═══
-
-        # ① schema_retrieval（为每个子问题单独检索）
-        schema_state = schema_retrieval_node({
-            **state,
-            "question": sub_q["question"],
+        budget = context_budget() // max(1, len(dependencies))
+        previous = [
+            {
+                "step": dep["sub_id"], "question": dep["question"][:200],
+                "sql": (dep.get("sql") or "")[:350],
+                "result_summary": compact_json(preview_rows(
+                    dep["rows"], max(128, budget - 800), truncated=dep["truncated"],
+                )),
+            }
+            for dep in dependencies
+        ]
+        result = _run_step({
+            **state, "question": step["question"], "context_from_previous": previous,
+            "debug_trace": [],
         })
-        # ② semantic_parse
-        semantic_state = semantic_parse_node({
-            **state,
-            "question": sub_q["question"],
-        })
-        # ③ sql_generation（注入前序上下文）
-        sql_state = sql_generation_node({
-            **state,
-            "question": sub_q["question"],
-            "metrics": semantic_state.get("metrics", []),
-            "dimensions": semantic_state.get("dimensions", []),
-            "filters": semantic_state.get("filters", {}),
-            "time_range": semantic_state.get("time_range", {}),
-            "sort": semantic_state.get("sort", {}),
-            "limit": semantic_state.get("limit"),
-            "candidate_tables": schema_state.get("candidate_tables", []),
-            "candidate_columns": schema_state.get("candidate_columns", []),
-            "context_from_previous": context_entries if context_entries else None,
-        })
-        # ④ sql_review（Review Agent 审查语义，传入候选 schema）
-        review_state = sql_review_node({
-            **state,
-            "question": sub_q["question"],
-            "generated_sql": sql_state.get("generated_sql"),
-            "candidate_tables": schema_state.get("candidate_tables", []),
-            "candidate_columns": schema_state.get("candidate_columns", []),
-            "candidate_relationships": schema_state.get("candidate_relationships", []),
-        })
-        # ⑤ validate：优先用 Review 后的 SQL；若被拒且 Review 改写了 SQL，
-        #    回退到 sql_gen 的原始 SQL 再验一次——Review 修正不该把能跑的 SQL 改坏
-        review_sql = review_state.get("generated_sql")
-        raw_sql = sql_state.get("generated_sql")
-        validate_state = sql_validation_node({
-            **state,
-            "generated_sql": review_sql,
-            "candidate_tables": schema_state.get("candidate_tables", []),
-            "candidate_columns": schema_state.get("candidate_columns", []),
-        })
-        if validate_state.get("sql_validation_error") and raw_sql and raw_sql != review_sql:
-            fallback = sql_validation_node({
-                **state,
-                "generated_sql": raw_sql,
-                "candidate_tables": schema_state.get("candidate_tables", []),
-                "candidate_columns": schema_state.get("candidate_columns", []),
-            })
-            if not fallback.get("sql_validation_error"):
-                validate_state = fallback
-        # ⑥ execute
-        exec_state = sql_execution_node({
-            **state,
-            "validated_sql": validate_state.get("validated_sql"),
-        })
-        # ⑦ repair（执行失败 → 走 ReAct Repair Agent，最多重试 3 次）
-        retry_count = 0
-        while exec_state.get("execution_error") and retry_count < 3:
-            retry_count += 1
-            repair_state = sql_repair_node({
-                **state,
-                "question": sub_q["question"],
-                "validated_sql": validate_state.get("validated_sql"),
-                # 修复基准用原始 SQL（Review 可能已改坏）；validate 失败时尤其如此
-                "generated_sql": raw_sql or review_state.get("generated_sql"),
-                "execution_error": exec_state.get("execution_error"),
-                "candidate_tables": schema_state.get("candidate_tables", []),
-                "candidate_columns": schema_state.get("candidate_columns", []),
-                "repair_attempts": retry_count,
-            })
-            exec_state = sql_execution_node({
-                **state,
-                "validated_sql": repair_state.get("validated_sql"),
-            })
-
-        # ═══ 记录结果 ═══
-        step_result = {
-            "sub_id": sub_q["id"],
-            "question": sub_q["question"],
-            "sql": exec_state.get("validated_sql") or review_state.get("generated_sql"),
-            "rows": exec_state.get("execution_result", []),
-            "error": exec_state.get("execution_error"),
+        traces.extend({**trace, "sub_id": number} for trace in result["debug_trace"])
+        sub_results[number] = {
+            "sub_id": number, "question": step["question"], "sql": result.get("validated_sql"),
+            "rows": result.get("execution_result", []), "truncated": result.get("execution_truncated", False),
+            "error": result.get("execution_error"), "error_code": result.get("execution_error_code"),
         }
-        if validate_state.get("sql_validation_error"):
-            step_result["validation_error"] = validate_state["sql_validation_error"]
-        sub_results.append(step_result)
+        if result.get("execution_error_code") in {
+            "FORBIDDEN_SQL", "FORBIDDEN_DATASOURCE", "BUDGET_EXCEEDED", "TOOL_TIMEOUT",
+        }:
+            raise ServiceError(result["execution_error_code"], result["execution_error"])
 
-        if exec_state.get("execution_error"):
-            failed_steps.add(sub_q["id"])
-            context_entries.append({
-                "step": sub_q["id"],
-                "status": "failed",
-                "error": exec_state["execution_error"],
-            })
-        else:
-            prev_rows = exec_state.get("execution_result", []) or []
-            # 用 JSON 而非 Python repr，LLM 更容易解析；
-            # 行数放宽到 20 以覆盖 "Top10 客户/品类" 这类需要完整 ID 列表的场景
-            context_entries.append({
-                "step": sub_q["id"],
-                "question": sub_q["question"],
-                "sql": step_result["sql"],
-                "result_summary": json.dumps(
-                    prev_rows[:CONTEXT_ROW_PREVIEW], ensure_ascii=False
-                ) + (
-                    f" ...(共 {len(prev_rows)} 行)"
-                    if len(prev_rows) > CONTEXT_ROW_PREVIEW else ""
-                ),
-            })
-
-    # ═══ Merge ═══
-    # （依赖失败的步骤已在循环中跳过并记录占位结果，这里不再重复传播）
-    merge_result = llm.generate_json(
-        system_prompt=MERGE_SYSTEM_PROMPT,
-        user_prompt=_build_merge_user_prompt(state["question"], sub_results),
-    )
-
+    results = list(sub_results.values())
+    rows_budget = context_budget() // max(1, len(results))
+    merge_data = [
+        {
+            "step": item["sub_id"], "question": item["question"][:180], "error_code": item["error_code"],
+            "data": preview_rows(item["rows"], rows_budget, truncated=item.get("truncated", False)),
+        }
+        for item in results
+    ]
+    failed = any(item.get("error") for item in results)
+    merge = LLMService().generate_json(MERGE_SYSTEM_PROMPT, compact_json({
+        "question": state["question"], "results": merge_data,
+    })) if any(not item.get("error") for item in results) else {"answer": "子查询未能完成。", "confidence": 0}
     return {
-        "sub_results": sub_results,
-        "final_answer": merge_result.get("answer", "Failed to merge."),
-        "confidence": float(merge_result.get("confidence", 0.8)),
-        "generated_sql": None,
-        "validated_sql": None,
-        "execution_result": [],
-        "execution_error": None,
+        "sub_results": results, "debug_trace": traces, "final_answer": merge.get("answer", "汇总未完成。"),
+        "confidence": float(merge.get("confidence", 0)),
+        "execution_error": "部分子查询未能完成。" if failed else None,
+        "execution_error_code": "DEPENDENCY_FAILED" if failed else None,
     }

@@ -13,6 +13,7 @@ htmlcov/
 
 # Virtual environments
 .venv/
+.tools/
 venv/
 env/
 ENV/
@@ -35,6 +36,10 @@ docs/superpowers/
 chroma_data/
 output/*
 !output/comparison.json
+!output/baseline/
+output/baseline/*
+!output/baseline/*.json
+!output/baseline/*requirements.txt
 *.sqlite
 *.sqlite3
 *.db

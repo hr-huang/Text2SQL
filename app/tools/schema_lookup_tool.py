@@ -1,19 +1,20 @@
-# app/tools/schema_lookup_tool.py
-
 from typing import Any
 
-from app.services.schema_service import SchemaService
+from app.core.run_scope import tool_span
+from app.services.datasources import load_catalog
 
 
 class SchemaLookupTool:
+    """Direct, catalog-only adapter retained for semantic review."""
+
     name = "schema_lookup"
     description = "查询指定数据源中某张表的字段结构"
 
-    def __init__(self):
-        self.schema_service = SchemaService()
-
     def run(self, datasource_id: str, table_name: str) -> dict[str, Any]:
-        return self.schema_service.get_table_schema(
-            datasource_id=datasource_id,
-            table_name=table_name,
-        )
+        with tool_span("schema.lookup", datasource_id=datasource_id) as trace:
+            catalog = load_catalog(datasource_id)
+            for table in catalog.data["tables"]:
+                if isinstance(table_name, str) and table["table_name"].casefold() == table_name.casefold():
+                    return table
+            trace["error_type"] = "FORBIDDEN_SQL"
+            return {"error": "请求的表不在授权范围内。", "columns": []}

@@ -1,79 +1,97 @@
-# app/services/llm_service.py
+"""OpenAI-compatible calls with per-task accounting and bounded retries."""
 
+from functools import lru_cache
 import json
 import os
+from pathlib import Path
+from time import monotonic, sleep
 from typing import Any
 
 from dotenv import load_dotenv
-from openai import OpenAI
+import httpx
+from openai import APIConnectionError, APIStatusError, OpenAI
 
-load_dotenv()
+from app.core.errors import ServiceError
+from app.core.run_scope import current_scope, time_left
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
+
+@lru_cache(maxsize=8)
+def _client(api_key: str, base_url: str | None, proxy: str) -> OpenAI:
+    http_client = httpx.Client(proxy=proxy, timeout=120.0) if proxy else None
+    return OpenAI(api_key=api_key, base_url=base_url, max_retries=0, http_client=http_client)
 
 
 class LLMService:
-    # 全局 token 统计
-    _total_input_tokens = 0
-    _total_output_tokens = 0
-    _call_count = 0
-    _total_prompt_chars = 0
-
-    def __init__(self):
-        # 读取当前激活的预设
-        preset = os.getenv("LLM_PRESET", "deepseek_v4_flash").upper()
-        api_key = os.getenv(f"{preset}_KEY", os.getenv("LLM_API_KEY"))
+    def __init__(self, preset: str | None = None):
+        preset = (preset or os.getenv("LLM_PRESET", "deepseek_v4_flash")).upper()
+        api_key = os.getenv(f"{preset}_KEY", os.getenv("LLM_API_KEY", "")).strip()
         base_url = os.getenv(f"{preset}_URL", os.getenv("LLM_BASE_URL"))
         self.model = os.getenv(f"{preset}_MODEL", os.getenv("LLM_MODEL", "deepseek-v4-flash"))
-
-        if not api_key:
-            raise RuntimeError("请先在 .env 文件中配置 API Key")
-
-        # 可选代理：某些网络环境访问 LLM API 需要代理（如 DeepSeek 走 Clash）。
-        # 支持按 preset 配置（{PRESET}_PROXY，优先）或全局 LLM_PROXY。
-        # 例如 DEEPSEEK_V4_FLASH_PROXY=http://127.0.0.1:7897，SiliconFlow 留空直连。
-        http_client = None
+        if not api_key or api_key in {"sk-xxx", "your_api_key_here"} or api_key.startswith("sk-your_"):
+            raise ServiceError("MODEL_NOT_CONFIGURED", "请先在项目 .env 中配置模型 API Key。")
         proxy = os.getenv(f"{preset}_PROXY", os.getenv("LLM_PROXY", "")).strip()
-        if proxy:
-            import httpx
-            http_client = httpx.Client(proxy=proxy, timeout=120.0)
+        self.client = _client(api_key, base_url, proxy)
 
-        self.client = OpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=120.0,
-            http_client=http_client,
-        )
-
-        # 思考模式配置（仅 DeepSeek V4 系列支持，Gemini/Kimi/MiMo 会报错）
         self.extra_body = {}
         if os.getenv("LLM_THINKING") == "enabled" and "deepseek" in self.model.lower():
             self.extra_body["thinking"] = {"type": "enabled"}
             self.extra_body["reasoning_effort"] = os.getenv("LLM_REASONING_EFFORT", "medium")
 
-    def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
-        kwargs = dict(
-            model=self.model,
-            messages=[
+    def _completion(self, system_prompt: str, user_prompt: str, **options):
+        kwargs = {
+            "model": self.model,
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0,
-            response_format={"type": "json_object"},
-        )
+            "temperature": 0,
+            **options,
+        }
         if self.extra_body:
             kwargs["extra_body"] = self.extra_body
-        response = self.client.chat.completions.create(**kwargs)
 
-        # 累计 token
-        if hasattr(response, "usage") and response.usage:
-            LLMService._total_input_tokens += response.usage.prompt_tokens or 0
-            LLMService._total_output_tokens += response.usage.completion_tokens or 0
-        LLMService._call_count += 1
-        LLMService._total_prompt_chars += len(system_prompt) + len(user_prompt)
+        scope = current_scope()
+        for attempt in range(2):
+            timeout = time_left(float(os.getenv("TEXT2SQL_MODEL_TIMEOUT", "90")))
+            if scope:
+                scope.reserve_model(self.model, len(system_prompt) + len(user_prompt))
+            start = monotonic()
+            error = None
+            usage = None
+            retry = False
+            try:
+                response = self.client.chat.completions.create(timeout=timeout, **kwargs)
+                usage = response.usage
+                time_left(timeout)
+                return response.choices[0].message
+            except (APIConnectionError, APIStatusError) as exc:
+                status = getattr(exc, "status_code", 0)
+                retry = isinstance(exc, APIConnectionError) or status in (408, 429) or status >= 500
+                error = "MODEL_UNAVAILABLE" if retry else "MODEL_REQUEST_FAILED"
+            except Exception as exc:
+                error = getattr(exc, "code", type(exc).__name__)
+                raise
+            finally:
+                if scope:
+                    input_tokens = (usage.prompt_tokens or 0) if usage else 0
+                    output_tokens = (usage.completion_tokens or 0) if usage else 0
+                    scope.input_tokens += input_tokens
+                    scope.output_tokens += output_tokens
+                    scope.emit("llm_finished", model=self.model,
+                               duration_ms=round((monotonic() - start) * 1000, 2),
+                               input_tokens=input_tokens, output_tokens=output_tokens,
+                               error_type=error)
+            if attempt or not retry:
+                raise ServiceError(error, "模型请求失败，请检查配置或稍后重试。")
+            sleep(time_left(0.25))
 
-        content = response.choices[0].message.content
-        if not content:
-            raise ValueError("大模型返回内容为空")
-        return self._loads_json(content, context="chat completion")
+    def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+        message = self._completion(
+            system_prompt, user_prompt, response_format={"type": "json_object"},
+        )
+        return self._loads_json(message.content)
 
     def generate_with_tools(
         self,
@@ -82,65 +100,18 @@ class LLMService:
         tools: list[dict],
         tool_choice: str = "auto",
     ) -> dict[str, Any]:
-        """Function Calling 模式：LLM 返回 tool_call 而非普通 JSON"""
-        kwargs = dict(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0,
-            tools=tools,
-            tool_choice=tool_choice,
-        )
-        if self.extra_body:
-            kwargs["extra_body"] = self.extra_body
-        response = self.client.chat.completions.create(**kwargs)
-
-        if hasattr(response, "usage") and response.usage:
-            LLMService._total_input_tokens += response.usage.prompt_tokens or 0
-            LLMService._total_output_tokens += response.usage.completion_tokens or 0
-        LLMService._call_count += 1
-        LLMService._total_prompt_chars += len(system_prompt) + len(user_prompt)
-
-        msg = response.choices[0].message
-        if msg.tool_calls:
-            tc = msg.tool_calls[0]
-            return {
-                "tool_name": tc.function.name,
-                "arguments": self._loads_json(
-                    tc.function.arguments,
-                    context=f"tool arguments for {tc.function.name}",
-                ),
-            }
-        return {"tool_name": None, "content": msg.content or ""}
+        message = self._completion(system_prompt, user_prompt, tools=tools, tool_choice=tool_choice)
+        if message.tool_calls:
+            tool = message.tool_calls[0].function
+            return {"tool_name": tool.name, "arguments": self._loads_json(tool.arguments)}
+        return {"tool_name": None, "content": message.content or ""}
 
     @staticmethod
-    def _loads_json(raw: str, context: str) -> dict[str, Any]:
+    def _loads_json(raw: str | None) -> dict[str, Any]:
         try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            snippet = raw[:500].replace("\n", "\\n")
-            raise ValueError(
-                f"Failed to parse {context} as JSON: {exc}. Raw prefix: {snippet}"
-            ) from exc
+            parsed = json.loads(raw or "")
+        except (TypeError, ValueError):
+            raise ServiceError("INVALID_MODEL_RESPONSE", "模型返回的 JSON 无法解析。") from None
         if not isinstance(parsed, dict):
-            raise ValueError(f"Expected {context} to be a JSON object, got {type(parsed).__name__}")
+            raise ServiceError("INVALID_MODEL_RESPONSE", "模型需要返回 JSON 对象。")
         return parsed
-
-    @classmethod
-    def reset_stats(cls):
-        cls._total_input_tokens = 0
-        cls._total_output_tokens = 0
-        cls._call_count = 0
-        cls._total_prompt_chars = 0
-
-    @classmethod
-    def get_stats(cls) -> dict:
-        return {
-            "calls": cls._call_count,
-            "input_tokens": cls._total_input_tokens,
-            "output_tokens": cls._total_output_tokens,
-            "total_tokens": cls._total_input_tokens + cls._total_output_tokens,
-            "prompt_chars": cls._total_prompt_chars,
-        }

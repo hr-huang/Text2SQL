@@ -2,6 +2,7 @@
 
 from app.agents.sql_review_agent import SQLReviewAgent
 from app.schemas.state import Text2SQLState
+from app.workflow.query_flow import review_reason
 
 
 def sql_review_node(state: Text2SQLState) -> dict:
@@ -27,4 +28,5 @@ def sql_review_node(state: Text2SQLState) -> dict:
         "sql_review_passed": result["approved"],
         "sql_review_issues": result["issues"],
         "sql_review_confidence": result["confidence"],
+        "review_reason": review_reason(state),
     }

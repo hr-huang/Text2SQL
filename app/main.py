@@ -1,61 +1,61 @@
-# app/main.py
-
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
-from dotenv import load_dotenv
 import os
+from pathlib import Path
 
-from app.api.routes.text2sql import router as text2sql_router
-from app.workflow.graph import compile_graph, set_graph
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
-load_dotenv()
+from app.api.routes.text2sql import error_response, router
+from app.core.errors import ServiceError
+from app.workflow.graph import set_graph
+from app.workflow.task_runner import open_runner
 
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
 app_name = os.getenv("APP_NAME", "Enterprise Text2SQL")
-app_env = os.getenv("APP_ENV", "dev")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 启动时：编译 LangGraph 工作流
-    graph = compile_graph()
-    set_graph(graph)
-    yield
-    # 关闭时：清理资源（目前无需操作）
+    with open_runner() as runner, ThreadPoolExecutor(max_workers=4, thread_name_prefix="text2sql") as executor:
+        app.state.runner = runner
+        app.state.executor = executor
+        set_graph(runner.graph)
+        try:
+            yield
+        finally:
+            set_graph(None)
 
 
 app = FastAPI(title=app_name, lifespan=lifespan)
+app.include_router(router, prefix="/api")
+app.mount("/static", StaticFiles(directory=ROOT / "frontend"), name="static")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@app.exception_handler(ServiceError)
+async def handle_service_error(request: Request, exc: ServiceError):
+    return error_response(exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_validation_error(request: Request, exc: RequestValidationError):
+    return error_response(ServiceError("INVALID_ARGUMENT", "请求参数无效。"))
 
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "app": app_name, "env": app_env}
-
-
-app.include_router(text2sql_router, prefix="/api")
-
-# 前端静态文件
-frontend_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
-app.mount("/static", StaticFiles(directory=frontend_dir), name="static")
+    return {"status": "ok", "app": app_name, "env": os.getenv("APP_ENV", "dev")}
 
 
 @app.get("/demo")
-async def demo_page():
-    demo_path = os.path.join(frontend_dir, "index.html")
-    with open(demo_path, encoding="utf-8") as f:
-        return HTMLResponse(content=f.read())
+def demo_page():
+    return FileResponse(ROOT / "frontend" / "index.html")
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app.main:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run(app, host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "8000")))

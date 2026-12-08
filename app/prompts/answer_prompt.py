@@ -2,6 +2,7 @@
 
 import json
 from typing import Any
+from app.services.context_service import context_budget, preview_rows
 
 
 ANSWER_SYSTEM_PROMPT = """
@@ -31,11 +32,12 @@ def build_answer_user_prompt(
     question: str,
     sql: str | None,
     rows: list[dict[str, Any]],
+    truncated: bool = False,
 ) -> str:
     payload = {
         "question": question,
-        "sql": sql,
-        "rows": rows,
+        "sql": (sql or "")[:450],
+        "data": preview_rows(rows, context_budget(), truncated=truncated),
     }
 
     return f"""
@@ -44,5 +46,5 @@ def build_answer_user_prompt(
 输入信息：
 {json.dumps(payload, ensure_ascii=False, indent=2)}
 
-只输出 JSON。
+数据预览截断时请说明可见范围。只输出 JSON。
 """

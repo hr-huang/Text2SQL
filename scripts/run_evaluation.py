@@ -13,7 +13,9 @@ output/comparison.json           # 多模型对比（跑多个模型时自动生
 """
 import json
 import os
-import sqlite3
+from collections import Counter
+from contextlib import nullcontext
+from statistics import mean, median, quantiles
 import sys
 import time
 from datetime import datetime, timezone, timedelta
@@ -29,8 +31,15 @@ load_dotenv()
 
 from app.workflow.state_helpers import create_initial_state
 from app.workflow.graph import compile_graph
+from app.core.errors import ServiceError
+from app.services.datasources import get_datasource
+from app.services.db_service import DBService
+from app.services.llm_service import LLMService
+from app.workflow.query_flow import ROUTE_VARIANTS
+from scripts.replay_gold import digest, replay
+from scripts.v1_eval_client import V1Graph
 EVAL_PATH    = PROJECT_ROOT / "data" / "eval_questions.json"
-DB_PATH      = PROJECT_ROOT / "data" / "ecommerce.db"
+HOLDOUT_PATH = PROJECT_ROOT / "data" / "eval_holdout.json"
 OUTPUT_DIR   = PROJECT_ROOT / "output"
 
 # 所有可评测的模型预设
@@ -58,172 +67,117 @@ def get_current_preset() -> str:
     return os.getenv("LLM_PRESET", "deepseek_v4_flash").lower()
 
 
-def run_eval_set(questions, graph, force_decompose: bool = False):
-    """跑评测集，返回详细结果"""
-    results = []
-    passed = 0
-    total_time = 0
+def run_eval_set(
+    questions, graph, force_decompose: bool = False, *, judge_preset: str | None = None,
+    include_rows: bool = False, route_variant: str = "optimized",
+):
+    """Exercise one model and configuration, recording task-specific traces."""
+    from app.core.run_scope import TaskScope, use_scope
+    from app.services.context_service import conversation_facts
+    from scripts.eval_schema_labels import coverage
 
+    results = []
+    aggregate = Counter()
     for i, q in enumerate(questions):
         print(f"  [{i+1}/{len(questions)}] {q['id']} {q['question'][:40]}...", end=" ", flush=True)
-        state = create_initial_state(
-            user_id="eval",
-            question=q["question"],
-            datasource_id="ecommerce_db",
-            session_id=f"eval_{q['id']}",
-            force_decompose=force_decompose,
-        )
-
-        t0 = time.time()
+        state = create_initial_state("eval", q["question"], "ecommerce_db", force_decompose=force_decompose)
+        state["route_variant"] = route_variant
+        events = []
+        scope = TaskScope(state["trace_id"], state["trace_id"], lambda name, data: events.append({
+            "type": name, **data,
+        }))
+        gold_rows = execute_gold_sql(q["gold_sql"])
+        start = time.perf_counter()
+        error = None
+        prior_usage = None
         try:
-            final = graph.invoke(state)
-        except Exception as e:
-            results.append({
-                "id": q["id"],
-                "question": q["question"],
-                "difficulty": q["difficulty"],
-                "status": "error",
-                "error": str(e)[:300],
-                "generated_sql": "",
-                "gold_sql": q["gold_sql"],
-                "match": False,
-                "generated_rows": [],
-                "gold_rows": [],
-                "rows_count": 0,
-                "gold_rows_count": 0,
-                "complexity": "?",
-                "elapsed": round(time.time() - t0, 2),
-            })
-            print("ERROR", flush=True)
-            continue
-
-        elapsed = time.time() - t0
-        total_time += elapsed
-
-        is_complex = q.get("difficulty") == "complex"
-        generated_sql = final.get("validated_sql") or final.get("generated_sql") or ""
+            previous = q.get("previous_question")
+            if previous:
+                prior = create_initial_state("eval", previous, "ecommerce_db")
+                prior["route_variant"] = route_variant
+                prior_scope = TaskScope(prior["trace_id"], prior["trace_id"])
+                with use_scope(prior_scope):
+                    previous_result = graph.invoke(prior)
+                prior_usage = previous_result.get("_legacy_usage", prior_scope.stats())
+                if previous_result.get("execution_error") or previous_result.get("sql_validation_error"):
+                    raise ServiceError("HISTORY_SETUP_FAILED", "留出题前置查询失败。")
+                if isinstance(graph, V1Graph):
+                    state["conversation_context"] = []
+                else:
+                    state["conversation_context"] = [conversation_facts(previous_result)]
+            start = time.perf_counter()
+            with use_scope(scope):
+                final = graph.invoke(state)
+        except Exception as exc:
+            final = {}
+            error = getattr(exc, "code", type(exc).__name__)
+        elapsed = time.perf_counter() - start
+        usage = final.get("_legacy_usage", scope.stats())
+        aggregate.update(usage)
+        trace = final.get("debug_trace", [])
         rows = final.get("execution_result", [])
-        has_error = bool(final.get("execution_error"))
-        complexity = final.get("complexity", "?")
-
-        # ── 复杂题：路由验证 + 子任务执行 + 最终答案比对 ──
-        routing_ok = None
-        sub_ok = None
-        answer_match = None
-        gold_rows: list[dict] = []
+        sub_results = final.get("sub_results") or []
+        generated_sql = final.get("validated_sql") or final.get("generated_sql") or ""
+        error = error or final.get("execution_error_code")
+        if not error and final.get("execution_error"):
+            error = "EXECUTION_ERROR"
+        if not error and final.get("sql_validation_error"):
+            error = "INVALID_SQL"
+        is_complex = q.get("difficulty") == "complex"
+        visited = {event.get("node") for event in trace}
+        routing_ok = {"decompose", "orchestrator"} <= visited if is_complex else None
+        successful_subqueries = sum(not row.get("error") for row in sub_results)
+        sub_ok = f"{successful_subqueries}/{len(sub_results)}" if sub_results else None
+        evidence_rows = sub_results[-1].get("rows", []) if sub_results else rows
+        truncated = final.get("execution_truncated") or any(step.get("truncated") for step in sub_results)
+        answer_match = bool(
+            final and not error and not truncated
+            and compare_results(evidence_rows, gold_rows, q.get("order_sensitive", False))
+        )
         judge_equiv = None
-        judge_reason = ""
-        if is_complex:
-            # ① 路由验证：必须真的走 decompose → orchestrator
-            debug = final.get("debug_trace", []) or []
-            visited = {e.get("node") for e in debug if isinstance(e, dict)}
-            routing_ok = {"decompose", "orchestrator"} <= visited
-
-            sub_results = final.get("sub_results", [])
-            if not sub_results:
-                # 没走编排（classify 判成简单题 / decompose 认为单条 SQL 可解）
-                # → 回退到结果等价校验：单条 SQL 答对也算对
-                gold_rows = execute_gold_sql(q["gold_sql"])
-                answer_match = compare_results(
-                    rows, gold_rows,
-                    order_sensitive=q.get("order_sensitive", False),
-                )
-                if answer_match:
-                    match, status = True, "pass"
-                else:
-                    # 规则层不过 → 交给 LLM 判语义等价（容忍格式/标识/粒度差异）
-                    judge_equiv, judge_reason = llm_judge(q["question"], rows, gold_rows)
-                    match = judge_equiv
-                    status = "pass|judge" if judge_equiv else "no_decompose"
-            else:
-                # ② 子任务执行成功率
-                ok = sum(1 for r in sub_results if not r.get("error") and len(r.get("rows", [])) > 0)
-                fail = len(sub_results) - ok
-                sub_ok = f"{ok}/{len(sub_results)}"
-
-                # ③ 最终答案比对：最后一步的结果集 vs gold_sql 结果集
-                gold_rows = execute_gold_sql(q["gold_sql"])
-                last_rows = sub_results[-1].get("rows", []) or []
-                answer_match = compare_results(
-                    last_rows, gold_rows,
-                    order_sensitive=q.get("order_sensitive", False),
-                )
-
-                if fail:
-                    match, status = False, f"sub_fail({sub_ok})"
-                elif answer_match:
-                    match, status = True, "pass"
-                else:
-                    # 规则层不过 → 交给 LLM 判语义等价
-                    judge_equiv, judge_reason = llm_judge(q["question"], last_rows, gold_rows)
-                    match = judge_equiv
-                    status = "pass|judge" if judge_equiv else "answer_mismatch"
-            if not routing_ok:
-                status = f"{status}|not_routed"
-        else:
-            # ── 简单/中等：SQL 执行结果对比 ──
-            gold_rows = execute_gold_sql(q["gold_sql"])
-            match = compare_results(rows, gold_rows, order_sensitive=q.get("order_sensitive", False))
-            status = "pass" if match else ("exec_error" if has_error else "mismatch")
-
-        if match:
-            passed += 1
-
+        if is_complex and not answer_match and not error and not truncated and judge_preset:
+            judge_equiv, _ = llm_judge(q["question"], evidence_rows, gold_rows, judge_preset)
+        match = answer_match or judge_equiv is True
+        status = (
+            "exec_error" if error else "truncated" if truncated else
+            "pass" if answer_match else "pass|judge" if judge_equiv else
+            "answer_mismatch" if is_complex else "mismatch"
+        )
         results.append({
-            "id": q["id"],
-            "question": q["question"],
-            "difficulty": q["difficulty"],
+            "id": q["id"], "question": q["question"], "difficulty": q["difficulty"],
             "expected_complexity": q.get("expected_complexity", ""),
-            "order_sensitive": q.get("order_sensitive", False),
-            "status": status,
-            "generated_sql": generated_sql,
-            "gold_sql": q["gold_sql"],
-            "match": match,
-            "complexity": complexity,
-            "routing_ok": routing_ok,
-            "sub_ok": sub_ok,
-            "answer_match": answer_match,
-            "judge_equiv": judge_equiv,
-            "judge_reason": judge_reason,
-            # complex 逐步明细：人工核验口径差异 vs 真错 时必须能回溯
-            "sub_results": final.get("sub_results", []) if is_complex else None,
-            "generated_rows": rows,
-            "gold_rows": gold_rows,
-            "rows_count": len(rows) if rows else 0,
-            "gold_rows_count": len(gold_rows) if gold_rows else 0,
-            "elapsed": round(elapsed, 2),
-            "debug_trace": final.get("debug_trace", []),
+            "status": status, "generated_sql": generated_sql, "gold_sql": q["gold_sql"],
+            "match": match, "error": error, "complexity": final.get("complexity", "?"),
+            "routing_ok": routing_ok, "sub_ok": sub_ok, "answer_match": answer_match,
+            "judge_equiv": judge_equiv, "judge_review_required": judge_equiv is not None,
+            "sub_results": sub_results if include_rows else [
+                {key: value for key, value in result.items() if key != "rows"} for result in sub_results
+            ],
+            "generated_rows": evidence_rows if include_rows else [],
+            "gold_rows": gold_rows if include_rows else [],
+            "rows_count": len(evidence_rows), "gold_rows_count": len(gold_rows),
+            "elapsed": round(elapsed, 4), "debug_trace": trace,
+            "task_usage": usage, "events": events, "schema_coverage": coverage(q, trace),
+            "prior_turn_usage": prior_usage,
         })
         print("PASS" if match else "FAIL", flush=True)
-
-    accuracy = passed / len(questions) * 100 if questions else 0
-    avg_time = total_time / len(questions) if questions else 0
-
-    from app.services.llm_service import LLMService
-    token_stats = LLMService.get_stats()
-
+    passed = sum(result["match"] for result in results)
+    durations = [result["elapsed"] for result in results]
+    p95 = quantiles(durations, n=100, method="inclusive")[94] if len(durations) > 1 else durations[0]
     return {
-        "total": len(questions),
-        "passed": passed,
-        "failed": len(questions) - passed,
-        "accuracy": round(accuracy, 1),
-        "avg_time_sec": round(avg_time, 1),
-        "tokens": token_stats,
-        "results": results,
+        "total": len(results), "passed": passed, "failed": len(results) - passed,
+        "accuracy": round(100 * passed / len(results), 1),
+        "avg_time_sec": round(mean(durations), 4),
+        "p50_sec": round(median(durations), 4), "p95_sec": round(p95, 4),
+        "tokens": dict(aggregate), "results": results,
     }
 
 
 def execute_gold_sql(sql: str) -> list[dict]:
-    """执行标准 SQL，返回结果集"""
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.execute(sql)
-        rows = [dict(row) for row in cursor.fetchall()]
-        conn.close()
-        return rows
-    except Exception:
-        return []
+    reply = DBService().execute_readonly_sql("ecommerce_db", sql)
+    if not reply["success"] or reply["truncated"]:
+        raise RuntimeError(f"Reference SQL failed or was truncated: {reply['error_code']}")
+    return reply["rows"]
 
 
 def _normalize_value(v) -> str:
@@ -258,7 +212,9 @@ def compare_results(generated_rows: list[dict], gold_rows: list[dict], order_sen
     def row_to_values_by_position(row: dict) -> tuple:
         return tuple(_normalize_value(v) for v in row.values())
 
-    if common:
+    if len(gen_keys) != len(gold_keys):
+        return False
+    if len(common) == len(gen_keys):
         key_fn = lambda r: row_to_values(r, common)
     else:
         key_fn = row_to_values_by_position
@@ -303,7 +259,7 @@ def _trim_rows(rows: list[dict], limit: int = 60) -> str:
     return text
 
 
-def llm_judge(question: str, gen_rows: list[dict], gold_rows: list[dict]) -> tuple[bool, str]:
+def llm_judge(question: str, gen_rows: list[dict], gold_rows: list[dict], preset: str) -> tuple[bool, str]:
     """第 2 层判分：规则匹配不过时，让 LLM 判断语义等价。
 
     Returns (equivalent, reason)。judge 本身异常时保守返回 (False, 异常信息)。
@@ -317,13 +273,13 @@ def llm_judge(question: str, gen_rows: list[dict], gold_rows: list[dict]) -> tup
         "这两个答案语义等价吗？"
     )
     try:
-        result = LLMService().generate_json(
+        result = LLMService(preset).generate_json(
             system_prompt=JUDGE_SYSTEM_PROMPT,
             user_prompt=user_prompt,
         )
         return bool(result.get("equivalent")), str(result.get("reason", ""))
     except Exception as exc:
-        return False, f"LLM judge 异常: {type(exc).__name__}: {exc}"
+        return False, type(exc).__name__
 
 
 def save_model_output(preset: str, summary: dict, tag: str = ""):
@@ -358,18 +314,26 @@ def save_model_output(preset: str, summary: dict, tag: str = ""):
             # 保留 trace（含每节点耗时/token + schema 节点返回的候选表），
             # analyze_bad_cases.py 依赖它做 table_out_of_scope / missing_join 判定。
             "debug_trace": r.get("debug_trace", []),
+            "task_usage": r.get("task_usage", {}),
+            "prior_turn_usage": r.get("prior_turn_usage"),
+            "events": r.get("events", []),
+            "schema_coverage": r.get("schema_coverage", {}),
+            "judge_review_required": r.get("judge_review_required", False),
         })
 
     output = {
         "model": preset,
         "tag": tag,
         "evaluated_at": datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S CST"),
+        "configuration": summary.get("configuration", {}),
         "summary": {
             "total": summary["total"],
             "passed": summary["passed"],
             "failed": summary["failed"],
             "accuracy": summary["accuracy"],
             "avg_time_sec": summary["avg_time_sec"],
+            "p50_sec": summary["p50_sec"],
+            "p95_sec": summary["p95_sec"],
             "tokens": summary["tokens"],
         },
         "results": compact_results,
@@ -543,80 +507,139 @@ def print_comparison(models):
 
 def main():
     import argparse
-    parser = argparse.ArgumentParser(description="Enterprise Text2SQL 评测框架")
-    parser.add_argument("--preset", type=str, default=None,
-                        help=f"指定模型预设运行（默认用 .env 里的 LLM_PRESET）。可用: {', '.join(ALL_PRESETS)}")
-    parser.add_argument("--all", action="store_true",
-                        help="对所有预设逐个运行评测")
-    parser.add_argument("--compare", action="store_true",
-                        help="仅根据已有结果重新生成 comparison.json（不跑评测）")
-    parser.add_argument("--tag", type=str, default="",
-                        help="版本标记（如 v2），用于区分改动前后的评测")
-    parser.add_argument("--difficulty", type=str, default=None,
-                        help="只跑指定难度：simple / medium / complex")
-    parser.add_argument("--force-decompose", action="store_true",
-                        help="强制走 decompose→orchestrator 编排路径（评测用）。"
-                             "默认不强制，保留 LLM 的智能判断——很多多跳题单条 SQL 也能解。")
-    args = parser.parse_args()
+    import subprocess
+    from tempfile import mkdtemp
 
-    if args.compare:
-        models = refresh_comparison()
-        print_comparison(models)
-        print(f"\ncomparison.json 已更新 ({len(models)} 个模型)")
+    from app.services.schema_service import SchemaService
+    from scripts.v1_eval_client import open_v1
+
+    parser = argparse.ArgumentParser(description="Enterprise Text2SQL 离线回放和模型评测")
+    parser.add_argument("--preset", choices=ALL_PRESETS)
+    parser.add_argument("--all", action="store_true", help="运行所有已列出的模型预设")
+    parser.add_argument("--compare", action="store_true", help="汇总本地已有报告")
+    parser.add_argument("--tag", default="")
+    parser.add_argument("--difficulty", choices=("simple", "medium", "complex"))
+    parser.add_argument("--dataset", choices=("original", "holdout"), default="original")
+    parser.add_argument("--force-decompose", action="store_true")
+    parser.add_argument("--offline", action="store_true", help="直接回放 68 道黄金 SQL，不启动模型")
+    parser.add_argument("--output", type=Path, help="离线回放 JSON 路径")
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--route-variant", choices=ROUTE_VARIANTS, default="optimized")
+    parser.add_argument("--schema-mode", choices=("full", "configured"), default="configured")
+    parser.add_argument("--cache", choices=("cold", "warm"), default="warm")
+    parser.add_argument("--judge-preset", choices=ALL_PRESETS, help="仅用于规则判分失败的复杂题")
+    parser.add_argument("--include-rows", action="store_true", help="显式在本地报告中保存完整结果行")
+    parser.add_argument("--v1-checkout", type=Path, help="原版 main 的独立检出目录")
+    parser.add_argument("--v1-python", type=Path, help="安装了 V1 依赖的 Python")
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("--rounds 必须大于 0")
+
+    if args.offline:
+        if args.dataset == "holdout":
+            from scripts.check_holdout import check_holdout
+            report = check_holdout()
+        else:
+            report = replay(args.rounds, PROJECT_ROOT / "uv.lock")
+        target = args.output or OUTPUT_DIR / ("v2-offline-holdout.json" if args.dataset == "holdout"
+                                              else "v2-sql-replay.json")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"离线 SQL 回放结果已保存 {target}")
+        if args.dataset == "holdout":
+            if report["passed"] != report["total"]:
+                raise SystemExit(1)
+        elif report["statuses"] != {"pass": report["questions"] * report["rounds"]}:
+            raise SystemExit(1)
         return
 
-    with open(EVAL_PATH, encoding="utf-8") as f:
-        data = json.load(f)
-    questions = data["questions"]
-    if args.difficulty:
-        questions = [q for q in questions if q.get("difficulty") == args.difficulty]
-        if not questions:
-            print(f"没有 {args.difficulty} 难度的题目")
-            return
+    if args.compare:
+        print_comparison(refresh_comparison())
+        return
 
-    tag = args.tag or datetime.now(CST).strftime("%m%d-%H%M")
-
-    print(f"评测集: {len(questions)} 题")
-    print(f"数据库: {DB_PATH}")
-    if args.tag:
-        print(f"版本标记: {args.tag}")
-
-    presets_to_run = []
-    if args.all:
-        presets_to_run = ALL_PRESETS
-    elif args.preset:
-        presets_to_run = [args.preset]
+    question_path = EVAL_PATH if args.dataset == "original" else HOLDOUT_PATH
+    payload = json.loads(question_path.read_text(encoding="utf-8"))
+    if args.dataset == "original":
+        questions = payload["questions"]
     else:
-        presets_to_run = [get_current_preset()]
+        questions = [
+            {**item, "difficulty": "complex" if item["category"] == "multi_hop" else "medium"}
+            for item in payload["cases"] if "gold_sql" in item
+        ]
+    if args.difficulty:
+        questions = [q for q in questions if q["difficulty"] == args.difficulty]
+    if not questions:
+        parser.error("当前数据集没有匹配难度的问题。")
+    source = get_datasource("ecommerce_db")
+    db_hash = digest(source.database)
+    source_head = None
+    if args.v1_checkout:
+        source_head = subprocess.check_output(
+            ["git", "-C", str(args.v1_checkout), "rev-parse", "HEAD"], text=True,
+        ).strip()
+        for filename, expected in (
+            ("ecommerce.db", db_hash), ("eval_questions.json", digest(EVAL_PATH)),
+            ("schema_catalog.json", digest(source.catalog)),
+        ):
+            if digest(args.v1_checkout / "data" / filename) != expected:
+                parser.error(f"V1 和 V2 的 {filename} 必须与基线一致。")
+        if args.schema_mode == "full":
+            os.environ["SILICONFLOW_API_KEY"] = ""
 
-    print(f"模型: {', '.join(presets_to_run)}")
-
-    for preset in presets_to_run:
-        print(f"\n{'='*60}")
-        print(f"  [RUN] {preset}")
-        print(f"{'='*60}")
-
-        # 切换 .env 中的 LLM_PRESET + 重置 token 统计
-        from app.services.llm_service import LLMService
-        LLMService.reset_stats()
-        old_preset = os.environ.get("LLM_PRESET")
-        os.environ["LLM_PRESET"] = preset
-
-        # 重新编译 graph（LLMService 读取 LLM_PRESET 环境变量）
-        graph = compile_graph()
-        summary = run_eval_set(questions, graph, force_decompose=args.force_decompose)
-        print_report(summary, preset)
-
-        save_model_output(preset, summary, tag=tag)
-
-        # 恢复
-        if old_preset:
-            os.environ["LLM_PRESET"] = old_preset
-
-    # 多模型对比
-    models = refresh_comparison()
-    if len(models) >= 2:
-        print_comparison(models)
+    model_presets = ALL_PRESETS if args.all else [args.preset or get_current_preset()]
+    tag = args.tag or datetime.now(CST).strftime("%Y%m%d-%H%M%S")
+    original_preset = os.getenv("LLM_PRESET")
+    original_chroma = os.getenv("TEXT2SQL_CHROMA_DIR")
+    try:
+        if args.judge_preset:
+            LLMService(args.judge_preset)
+        for preset in model_presets:
+            os.environ["LLM_PRESET"] = preset
+            model = LLMService().model
+            for round_number in range(1, args.rounds + 1):
+                round_tag = f"{tag}-{args.cache}-r{round_number}"
+                cache_root = OUTPUT_DIR / "schema-bench" / ("v1" if args.v1_checkout else "v2")
+                cache_root.mkdir(parents=True, exist_ok=True)
+                cache_dir = (Path(mkdtemp(prefix=f"{round_tag}-", dir=cache_root))
+                             if args.cache == "cold" else cache_root / "warm")
+                os.environ["TEXT2SQL_CHROMA_DIR"] = str(cache_dir)
+                os.environ["RAG_MODE"] = args.schema_mode
+                if args.cache == "warm" and not args.v1_checkout:
+                    SchemaService()
+                graph_context = (
+                    open_v1(args.v1_checkout.resolve(), args.v1_python.resolve() if args.v1_python else None,
+                            cache_dir, warm=args.cache == "warm")
+                    if args.v1_checkout else nullcontext(compile_graph())
+                )
+                with graph_context as graph:
+                    summary = run_eval_set(
+                        questions, graph, args.force_decompose, judge_preset=args.judge_preset,
+                        include_rows=args.include_rows, route_variant=args.route_variant,
+                    )
+                summary["configuration"] = {
+                    "mode": "live_model", "actual_model": model, "v1_commit": source_head,
+                    "route_variant": "v1" if source_head else args.route_variant,
+                    "schema_mode": args.schema_mode, "cache": args.cache,
+                    "round": round_number, "rounds": args.rounds, "judge_preset": args.judge_preset,
+                    "database_sha256": db_hash, "questions_sha256": digest(question_path),
+                    "dataset": args.dataset,
+                    "catalog_sha256": digest(source.catalog), "lock_sha256": digest(PROJECT_ROOT / "uv.lock"),
+                    "rag_hybrid_enabled": os.getenv("RAG_HYBRID_ENABLED", "1"),
+                    "rag_rerank_enabled": os.getenv("RAG_RERANK_ENABLED", "1"),
+                    "rag_threshold": os.getenv("RAG_THRESHOLD", "15"),
+                    "embedding_model": os.getenv("SILICONFLOW_EMBEDDING_MODEL", "BAAI/bge-m3"),
+                    "rerank_model": os.getenv("SILICONFLOW_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
+                }
+                print_report(summary, preset)
+                save_model_output(preset, summary, tag=round_tag)
+    except ServiceError as exc:
+        parser.exit(2, f"{exc.code} {exc}\n")
+    finally:
+        for key, value in (("LLM_PRESET", original_preset), ("TEXT2SQL_CHROMA_DIR", original_chroma)):
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 if __name__ == "__main__":

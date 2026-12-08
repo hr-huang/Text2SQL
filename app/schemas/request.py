@@ -1,11 +1,17 @@
-# app/schemas/request.py
-#pydantic 是 FastAPI 默认常用的数据校验工具。检查json传入是否符合要求
-from pydantic import BaseModel
-# Optional[str] 的意思是：这个字段可以是字符串，也可以不传
-from typing import Optional
+from pydantic import BaseModel, Field, field_validator
+
 
 class Text2SQLRequest(BaseModel):
-    user_id: str
-    question: str
-    datasource_id: str
-    session_id: Optional[str] = None
+    # Retained for V1 clients. Ownership is based on the server-issued cookie.
+    user_id: str | None = Field(default=None, max_length=128)
+    question: str = Field(min_length=1, max_length=2000)
+    datasource_id: str = Field(default="ecommerce_db", min_length=1, max_length=64)
+    session_id: str | None = Field(default=None, max_length=128)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("question")
+    @classmethod
+    def strip_question(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("question must contain text")
+        return value.strip()

@@ -1,8 +1,8 @@
-const API=location.hostname==='localhost'?'/api':'http://localhost:8000/api';
+const API='/api';
 let ds='ecommerce_db';
 
 // ══════════════════════════════════════════════════════════════
-// LangGraph flowchart — 15 real nodes
+// LangGraph flowchart
 // Horizontal lanes with explicit edge routing to avoid overlaps.
 // ══════════════════════════════════════════════════════════════
 
@@ -10,6 +10,7 @@ const SVG_W=1040, SVG_H=700;
 const CW=132, CH=64;
 
 const NODES = [
+  {id:'context',           em:'💬', lb:'会话上下文',   cx:170, cy:200, lane:'side'},
   {id:'answer_non_data',   em:'💬', lb:'非数据回答',   cx:170, cy:118, lane:'side'},
   {id:'decompose',         em:'🧩', lb:'拆解问题',     cx:462, cy:118, lane:'side'},
   {id:'orchestrator',      em:'🎯', lb:'编排执行',     cx:616, cy:118, lane:'side'},
@@ -18,14 +19,15 @@ const NODES = [
   {id:'semantic',          em:'📝', lb:'语义解析',     cx:462, cy:280, lane:'main'},
   {id:'schema',            em:'🗄️', lb:'Schema 检索',  cx:616, cy:280, lane:'main'},
   {id:'sql_gen',           em:'⚡', lb:'生成 SQL',     cx:770, cy:280, lane:'main'},
-  {id:'sql_review',        em:'🔍', lb:'SQL 审查',     cx:924, cy:280, lane:'main'},
-  {id:'self_reflection',   em:'🪞', lb:'自反思',       cx:924, cy:354, lane:'reflect'},
-  {id:'validate',          em:'🛡️', lb:'SQL 校验',     cx:924, cy:428, lane:'exec'},
+  {id:'validate',          em:'🛡️', lb:'SQL 校验',     cx:924, cy:280, lane:'main'},
+  {id:'sql_review',        em:'🔍', lb:'SQL 审查',     cx:924, cy:354, lane:'main'},
+  {id:'validate_review',   em:'🛡️', lb:'复验 SQL',     cx:924, cy:428, lane:'exec'},
+  {id:'self_reflection',   em:'🪞', lb:'自反思',       cx:770, cy:354, lane:'reflect'},
   {id:'execute',           em:'▶️', lb:'执行查询',     cx:770, cy:428, lane:'exec'},
   {id:'answer',            em:'💬', lb:'汇总回答',     cx:616, cy:428, lane:'exec'},
-  {id:'answer_valid_fail', em:'❌', lb:'校验失败',     cx:616, cy:590, lane:'fail'},
+  {id:'answer_validation_failed', em:'❌', lb:'校验失败', cx:616, cy:590, lane:'fail'},
   {id:'sql_repair',        em:'🔧', lb:'ReAct 修复',   cx:770, cy:590, lane:'fail'},
-  {id:'answer_exec_fail',  em:'❌', lb:'执行失败',     cx:924, cy:590, lane:'fail'},
+  {id:'answer_exec_failed', em:'❌', lb:'执行失败',     cx:924, cy:590, lane:'fail'},
 ];
 
 const POS = {};
@@ -34,7 +36,8 @@ NODES.forEach(n => {
 });
 
 const EDGES = [
-  {f:'START',         t:'detect_intent',      d:'M58 280 L98 280'},
+  {f:'START',         t:'context',            d:'M58 280 L78 280 L78 200 L104 200'},
+  {f:'context',       t:'detect_intent',      d:'M170 232 L170 248'},
   {f:'detect_intent', t:'classify',           c:'是数据问题', d:'M236 280 L250 280'},
   {f:'detect_intent', t:'answer_non_data',    c:'非数据',     d:'M170 248 L170 150', lx:184, ly:202, ta:'start'},
   {f:'classify',      t:'semantic',           c:'简单',       d:'M382 280 L396 280'},
@@ -43,20 +46,27 @@ const EDGES = [
   {f:'orchestrator',  t:'END',                d:'M682 118 L734 118'},
   {f:'semantic',      t:'schema',             d:'M528 280 L550 280'},
   {f:'schema',        t:'sql_gen',            d:'M682 280 L704 280'},
-  {f:'sql_gen',       t:'sql_review',         d:'M836 280 L858 280'},
-  {f:'sql_review',    t:'self_reflection',    d:'M924 312 L924 322'},
-  {f:'self_reflection',t:'validate',          d:'M924 386 L924 396'},
-  {f:'validate',      t:'execute',            c:'通过',       d:'M858 428 L836 428'},
-  {f:'validate',      t:'answer_valid_fail',  c:'失败',       d:'M924 460 L924 536 L616 536 L616 558', lx:936, ly:504, ta:'start'},
+  {f:'sql_gen',       t:'validate',           d:'M836 280 L858 280'},
+  {f:'validate',      t:'sql_review',         d:'M924 312 L924 322'},
+  {f:'sql_review',    t:'validate_review',    d:'M924 386 L924 396'},
+  {f:'validate',      t:'self_reflection',    d:'M858 300 L847 320 L847 354 L836 354'},
+  {f:'validate_review',t:'self_reflection',   d:'M858 410 L847 390 L847 354 L836 354'},
+  {f:'self_reflection',t:'execute',           d:'M770 386 L770 396'},
+  {f:'validate',      t:'execute',            d:'M858 287 L693 287 L693 410 L704 410'},
+  {f:'validate_review',t:'execute',           d:'M858 428 L836 428'},
+  {f:'validate',      t:'answer_validation_failed', d:'M990 280 L1025 280 L1025 530 L616 530 L616 558'},
+  {f:'validate_review',t:'answer_validation_failed', d:'M924 460 L924 530 L616 530 L616 558'},
+  {f:'validate',      t:'sql_repair',         d:'M1000 280 L1010 290 L1010 545 L770 545 L770 558'},
+  {f:'validate_review',t:'sql_repair',        d:'M885 460 L885 545 L770 545 L770 558'},
   {f:'execute',       t:'answer',             c:'成功',       d:'M704 428 L682 428'},
-  {f:'execute',       t:'sql_repair',         c:'失败<3',     d:'M770 460 L770 558', lx:784, ly:512, ta:'start'},
-  {f:'execute',       t:'answer_exec_fail',   c:'失败≥3',     d:'M820 460 L820 502 L1000 502 L1000 558 L924 558', lx:932, ly:492, ta:'start'},
-  {f:'sql_repair',    t:'execute',            c:'重试',       d:'M704 590 L690 590 L690 460 L770 460', lx:678, ly:522, ta:'end'},
-  {f:'sql_repair',    t:'answer_exec_fail',   c:'放弃',       d:'M836 590 L858 590'},
+  {f:'execute',       t:'sql_repair',         c:'可修复',     d:'M770 460 L770 558', lx:784, ly:512, ta:'start'},
+  {f:'execute',       t:'answer_exec_failed', c:'终止',       d:'M820 460 L820 502 L1000 502 L1000 558 L924 558', lx:932, ly:492, ta:'start'},
+  {f:'sql_repair',    t:'answer',             c:'复用结果',   d:'M704 590 L690 590 L690 450 L682 450', lx:682, ly:518, ta:'end'},
+  {f:'sql_repair',    t:'answer_exec_failed', c:'失败',       d:'M836 590 L858 590'},
   {f:'answer',        t:'END',                d:'M616 460 L616 512'},
   {f:'answer_non_data',   t:'END',            d:'M236 118 L288 118'},
-  {f:'answer_valid_fail', t:'END',            d:'M616 622 L616 662'},
-  {f:'answer_exec_fail',  t:'END',            d:'M924 622 L924 662'},
+  {f:'answer_validation_failed',t:'END',      d:'M616 622 L616 662'},
+  {f:'answer_exec_failed',t:'END',            d:'M924 622 L924 662'},
 ];
 
 let visited=[], current=null, isComplex=false;
@@ -159,6 +169,7 @@ function lightEdge(f,t){
 }
 
 function nodeEvent(name){
+  if(!POS[name])return;
   if(name==='detect_intent' && visited.length===0) resetGraph();
   if(visited.includes(name)) return;
   if(current && current!==name) setState(current, 'done');
@@ -186,29 +197,22 @@ function dimSkipped(nodeName){
   }
   // Fork 3: validate → execute | answer_valid_fail
   if(nodeName==='execute'){
-    setState('answer_valid_fail','skipped');
+    setState('answer_validation_failed','skipped');
   }
   // Fork 4: execute → answer | sql_repair | answer_exec_fail
   if(nodeName==='answer'){
-    setState('sql_repair','skipped');
-    setState('answer_exec_fail','skipped');
+    if(!visited.includes('sql_repair'))setState('sql_repair','skipped');
+    setState('answer_exec_failed','skipped');
   }
 }
 
 function doneAll(){
   $('.gn').forEach(g=>{
     const s=g.getAttribute('data-state');
-    if(s==='pending'||s==='active') g.setAttribute('data-state','done');
+    if(s==='active')g.setAttribute('data-state','done');
+    if(s==='pending')g.setAttribute('data-state','skipped');
   });
-  $('.ge,.ge-cond,.ge-dot,.ge-loop,.ge-loop-tag')
-    .forEach(l=>l.setAttribute('data-lit','1'));
-  const pc=$1('progressCard');
-  if(!pc) return;
-  pc.style.opacity='0'; pc.style.maxHeight='0'; pc.style.marginBottom='0';
-  setTimeout(()=>{
-    pc.style.display='none';
-    ['sqlCard','answerCard'].forEach(id=>{const c=$1(id); if(c)c.style.display='block'});
-  },400);
+  if(visited.length)lightEdge(visited.at(-1),'END');
 }
 
 // ── Schema ──
@@ -240,54 +244,191 @@ async function loadSchema(){
   }catch(e){el.innerHTML='<div class="loading" style="color:var(--red)">Failed to load schema</div>'}
 }
 function tg(id){$1(id).classList.toggle('open');$1('caret_'+id).classList.toggle('open')}
-function onDS(){ds=$1('ds').value;loadSchema();addMsg('已切换数据源')}
+function onDS(){ds=$1('ds').value;loadSchema();newConversation()}
 
 // ── Chat ──
-function ask(q){
-  const question=q||$1('qInput').value.trim();
-  if(!question)return;
-  if(!q)$1('qInput').value='';
-  addMsg(question,true);setBusy(true);hideBlocks();
-  $1('emptyState').style.display='none';
-  const pc=$1('progressCard');
-  pc.style.display='block';pc.style.maxHeight='700px';pc.style.opacity='1';pc.style.marginBottom='';
-  resetGraph();
-  fetch(API+'/text2sql/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:'demo',question,datasource_id:ds,session_id:'demo'})})
-  .then(async resp=>{
-    if(!resp.ok)throw new Error('HTTP '+resp.status);
-    const reader=resp.body.getReader();const dec=new TextDecoder();let buf='',fSql='',fAns='',fRows=[],fConf=0;
-    while(true){const{done,value}=await reader.read();if(done)break;
-    buf+=dec.decode(value,{stream:true});const ls=buf.split('\n');buf=ls.pop()||'';
-    for(const l of ls){if(!l.startsWith('data:'))continue;try{const ev=JSON.parse(l.slice(5).trim());
-    if(ev.type==='start'){nodeEvent('detect_intent')}
-    else if(ev.type==='node'){
-      nodeEvent(ev.node);
-      if(ev.sql){fSql=ev.sql;$1('sqlCard').style.display='block';$1('sqlBlock').innerHTML=hlSQL(ev.sql)}
-      if(ev.answer){fAns=ev.answer;$1('answerCard').style.display='block';$1('answerBlock').textContent=ev.answer}
-      if(ev.rows&&ev.rows.length){fRows=ev.rows;$1('tableCard').style.display='block';$1('rowCount').textContent='['+(ev.row_count||ev.rows.length)+' rows]';renderTable(ev.rows)}
-      if(ev.confidence!=null)fConf=ev.confidence;
-      if(ev.warnings&&ev.warnings.length){renderWarnings(ev.warnings)}
-      if(ev.self_reflection){renderRisk(ev.self_reflection)}
-    }else if(ev.type==='cost_summary'){
-      $1('costCard').style.display='block';
-      $1('costTokens').textContent=(ev.tokens||0).toLocaleString();
-      $1('costCalls').textContent=(ev.calls||0).toString();
-    }else if(ev.type==='done'){doneAll()}
-    }catch(e){}}}
-    setBusy(false);
-    if(fRows&&fRows.length)renderChart(fRows);
-    if(!fAns)fAns='查询完成';addMsg(fAns);
-    if(fConf){$1('confBar').style.display='flex';$1('confFill').style.width=Math.round(fConf*100)+'%';$1('confText').textContent=Math.round(fConf*100)+'%'}
-  }).catch(err=>{setBusy(false);$1('progressCard').style.display='none';toast('Connection Refused — 确认后端已启动')});
+const sessionKey=()=>`text2sql.session.${ds}`;
+const taskKey=()=>`text2sql.task.${ds}`;
+let busy=false;
+
+function newConversation(){
+  if(busy)return;
+  sessionStorage.removeItem(sessionKey());
+  sessionStorage.removeItem(taskKey());
+  $1('chatMsgs').replaceChildren();
+  hideBlocks();
+  $1('progressCard').style.display='none';
+  $1('emptyState').style.display='';
+  $1('qInput').focus();
 }
-function addMsg(txt,isUser){const d=document.createElement('div');d.className='msg '+(isUser?'user':'ai');d.textContent=txt;const c=$1('chatMsgs');c.appendChild(d);c.scrollTop=c.scrollHeight}
-function setBusy(b){$1('sendBtn').disabled=b;const d=$1('dot');d.className='status-dot '+(b?'busy':'online');$1('statusLabel').textContent=b?'BUSY':'ONLINE'}
-function hideBlocks(){['sqlCard','answerCard','chartCard','tableCard','confBar','costCard'].forEach(id=>{const c=$1(id);if(c)c.style.display='none'})}
-function hlSQL(s){return s.replace(/\b(SELECT|FROM|WHERE|AND|OR|JOIN|INNER|LEFT|RIGHT|ON|GROUP|BY|ORDER|ASC|DESC|LIMIT|HAVING|COUNT|SUM|AVG|MAX|MIN|AS|DISTINCT|IN|NOT|NULL|IS|LIKE|BETWEEN|CASE|WHEN|THEN|ELSE|END|UNION|ALL|EXISTS|CREATE|TABLE|INSERT|UPDATE|DELETE|DROP|ALTER|INDEX|PRIMARY|KEY|FOREIGN|REFERENCES|INTO|VALUES|SET)\b/gi,'<span class="sql-kw">$1</span>').replace(/'[^']*'/g,'<span class="sql-str">$&</span>').replace(/\b(\d+\.?\d*)\b/g,'<span class="sql-num">$1</span>')}
-function renderWarnings(w){$1('costCard').style.display='block';const list=$1('warnList');const items=list.children;const existing=new Set(Array.from(items).map(d=>d.dataset.w));const fresh=w.filter(x=>!existing.has(x));for(const x of fresh){const d=document.createElement('div');d.textContent='• '+x;d.dataset.w=x;list.appendChild(d)}$1('costWarn').textContent=list.children.length}
-function renderRisk(sr){const p=$1('riskPill');const lvl=(sr&&sr.risk_level)||'low';p.className='risk-pill risk-'+lvl;p.textContent='Self-Reflection: '+lvl.toUpperCase()+' risk';p.style.display='inline-block'}
-function renderTable(rows){const cols=Object.keys(rows[0]);const t=$1('dataTable');t.innerHTML='<thead><tr>'+cols.map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+cols.map(c=>{const v=r[c];return'<td class="'+(typeof v==='number'?'num':'')+'">'+(v===null?'<span style="color:var(--text-dim)">null</span>':v)+'</td>'}).join('')+'</tr>').join('')+'</tbody>'}
-function toast(m){const t=$1('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',4000)}
+
+function beginProgress(){
+  setBusy(true);hideBlocks();resetGraph();
+  $1('emptyState').style.display='none';
+  const card=$1('progressCard');
+  card.style.display='block';card.style.maxHeight='700px';card.style.opacity='1';card.style.marginBottom='';
+  $1('warnList').replaceChildren();$1('costWarn').textContent='0';
+}
+
+async function jsonRequest(url, options){
+  const response=await fetch(url,options);
+  if(!response.ok){
+    const payload=await response.json().catch(()=>({}));
+    const error=new Error(payload.error?.message||`请求失败 (${response.status})`);
+    error.code=payload.error?.code;
+    throw error;
+  }
+  return response;
+}
+
+async function readEvents(response, onEvent){
+  const reader=response.body.getReader();
+  const decoder=new TextDecoder();
+  let buffer='';
+  try{
+    while(true){
+      const {done,value}=await reader.read();
+      if(done)break;
+      buffer+=decoder.decode(value,{stream:true});
+      const lines=buffer.split('\n');
+      buffer=lines.pop();
+      for(const line of lines){
+        if(line.startsWith('data:'))onEvent(JSON.parse(line.slice(5)));
+      }
+    }
+  }finally{reader.releaseLock()}
+}
+
+function showResult(result){
+  doneAll();
+  if(result.sql){$1('sqlCard').style.display='block';$1('sqlBlock').textContent=result.sql}
+  $1('answerCard').style.display='block';
+  $1('answerBlock').textContent=result.answer;
+  addMsg(result.answer);
+  const preview=result.rows.slice(0,50);
+  if(preview.length){
+    $1('tableCard').style.display='block';
+    const allVisible=preview.length===result.rows.length&&!result.truncated;
+    $1('rowCount').textContent=allVisible?`${preview.length} 行`:`显示 ${preview.length} 行 · 结果有截断`;
+    renderTable(preview);renderChart(preview);
+  }
+  if(result.warnings?.length)renderWarnings(result.warnings);
+  const confidence=Math.round(result.confidence*100);
+  if(confidence){
+    $1('confBar').style.display='flex';$1('confFill').style.width=confidence+'%';
+    $1('confText').textContent=confidence+'%';
+  }
+  $1('costCard').style.display='block';
+  $1('costTokens').textContent=(result.usage?.total_tokens||0).toLocaleString();
+  $1('costCalls').textContent=result.usage?.calls||0;
+}
+
+async function restoreTask(taskId){
+  const url=API+'/tasks/'+encodeURIComponent(taskId);
+  let task=await (await jsonRequest(url)).json();
+  if(task.recoverable)task=await (await jsonRequest(url+'/resume',{method:'POST'})).json();
+  if(task.status==='RUNNING'){
+    await readEvents(await jsonRequest(url+'/events'), event=>{
+      if(event.type==='node_finished'&&event.payload?.node)nodeEvent(event.payload.node);
+    });
+    task=await (await jsonRequest(url)).json();
+  }
+  if(task.status==='SUCCEEDED')showResult(task.result);
+  else if(task.recoverable)throw new Error('任务已中断，刷新页面可恢复。');
+  else if(task.status==='FAILED')addMsg(task.error?.message||'查询失败。');
+  else throw new Error('连接已中断，刷新页面可继续查看任务。');
+  sessionStorage.removeItem(taskKey());
+}
+
+async function ask(q){
+  const question=q||$1('qInput').value.trim();
+  if(!question||busy)return;
+  if(!q)$1('qInput').value='';
+  addMsg(question,true);beginProgress();
+  try{
+    const send=()=>jsonRequest(API+'/text2sql/stream',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({question,datasource_id:ds,session_id:sessionStorage.getItem(sessionKey())})
+    });
+    let response;
+    try{response=await send()}
+    catch(error){
+      if(error.code!=='SESSION_NOT_FOUND')throw error;
+      sessionStorage.removeItem(sessionKey());
+      response=await send();
+    }
+    let ended=false;
+    await readEvents(response,event=>{
+      if(event.type==='start'){
+        sessionStorage.setItem(sessionKey(),event.session_id);
+        sessionStorage.setItem(taskKey(),event.task_id);
+      }else if(event.type==='node'&&event.node){nodeEvent(event.node)}
+      else if(event.type==='done'){ended=true;showResult(event.result)}
+      else if(event.type==='error'){ended=true;addMsg(event.error?.message||'查询失败。')}
+    });
+    if(ended)sessionStorage.removeItem(taskKey());
+    else {
+      const taskId=sessionStorage.getItem(taskKey());
+      if(taskId)await restoreTask(taskId);
+      else throw new Error('未收到任务编号。');
+    }
+  }catch(error){
+    const waiting=sessionStorage.getItem(taskKey());
+    if(waiting)await restoreTask(waiting).catch(()=>addMsg(error.message));
+    else addMsg(error.message);
+  }finally{setBusy(false)}
+}
+
+function addMsg(text,isUser){
+  const message=document.createElement('div');
+  message.className='msg '+(isUser?'user':'ai');
+  message.textContent=text;
+  const container=$1('chatMsgs');
+  container.append(message);container.scrollTop=container.scrollHeight;
+}
+
+function setBusy(value){
+  busy=value;
+  $1('sendBtn').disabled=value;
+  $1('newChatBtn').disabled=value;
+  $1('ds').disabled=value;
+  $1('dot').className='status-dot '+(value?'busy':'online');
+  $1('statusLabel').textContent=value?'BUSY':'ONLINE';
+}
+
+function hideBlocks(){
+  ['sqlCard','answerCard','chartCard','tableCard','confBar','costCard'].forEach(id=>$1(id).style.display='none');
+}
+
+function renderWarnings(warnings){
+  const list=$1('warnList');
+  for(const text of warnings){
+    const warning=document.createElement('div');
+    warning.textContent='• '+text;
+    list.append(warning);
+  }
+  $1('costWarn').textContent=list.children.length;
+}
+
+function renderTable(rows){
+  const table=$1('dataTable');
+  table.replaceChildren();
+  const columns=Object.keys(rows[0]);
+  const header=table.createTHead().insertRow();
+  for(const name of columns){
+    const cell=document.createElement('th');
+    cell.textContent=name;header.append(cell);
+  }
+  const body=table.createTBody();
+  for(const row of rows){
+    const tr=body.insertRow();
+    for(const name of columns){
+      const cell=tr.insertCell();
+      cell.textContent=row[name]??'null';
+      if(typeof row[name]==='number')cell.className='num';
+    }
+  }
+}
 
 // ── Charts ──
 function renderChart(rows){
@@ -301,7 +442,7 @@ function renderChart(rows){
   setTimeout(()=>{
     const dom=$1('chartBox');let c=echarts.getInstanceByDom(dom);if(c)c.dispose();c=echarts.init(dom);
     const catData=rows.map(r=>String(r[catCol]||''));
-    const o={tooltip:{trigger:ct==='pie'?'item':'axis'}};
+    const o={tooltip:{trigger:ct==='pie'?'item':'axis',renderMode:'richText'}};
     if(ct!=='pie'){
       o.grid={left:80,right:20,top:20,bottom:ct==='bar'?80:40};
       o.xAxis={type:'category',data:catData,axisLabel:{color:'#6b7280',fontSize:11,rotate:ct==='bar'?35:0,overflow:'truncate',width:ct==='bar'?100:undefined}};
@@ -316,3 +457,10 @@ function renderChart(rows){
 
 (async function ping(){try{const r=await fetch('/health');if(r.ok){$1('dot').className='status-dot online';$1('statusLabel').textContent='ONLINE'}}catch(e){$1('dot').className='status-dot';$1('dot').style.background='var(--red)';$1('statusLabel').textContent='OFFLINE'};setTimeout(ping,30000)})();
 loadSchema();
+
+if(sessionStorage.getItem(taskKey())){
+  beginProgress();
+  restoreTask(sessionStorage.getItem(taskKey()))
+    .catch(error=>addMsg(error.message))
+    .finally(()=>setBusy(false));
+}

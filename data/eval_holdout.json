@@ -1,0 +1,319 @@
+{
+  "dataset": "ecommerce_v2_holdout",
+  "total": 20,
+  "cases": [
+    {
+      "id": "H01",
+      "category": "follow_up",
+      "question": "那按订单状态分别多少笔？",
+      "previous_question": "2025 年 7 月有多少笔订单？",
+      "gold_sql": "SELECT status, COUNT(*) AS n FROM orders WHERE order_date >= '2025-07-01' AND order_date < '2025-08-01' GROUP BY status ORDER BY status",
+      "required_tables": [
+        "orders"
+      ],
+      "required_columns": [
+        "orders.status",
+        "orders.order_date"
+      ],
+      "order_sensitive": true
+    },
+    {
+      "id": "H02",
+      "category": "follow_up",
+      "question": "它在 2025 年卖了几件？",
+      "previous_question": "请查商品 ID 为 1 的商品名称。",
+      "gold_sql": "SELECT SUM(d.quantity) AS units FROM order_details d JOIN orders o ON d.order_id=o.order_id WHERE d.product_id=1 AND o.order_date >= '2025-01-01' AND o.order_date < '2026-01-01'",
+      "required_tables": [
+        "order_details",
+        "orders"
+      ],
+      "required_columns": [
+        "order_details.quantity",
+        "order_details.order_id",
+        "order_details.product_id",
+        "orders.order_id",
+        "orders.order_date"
+      ],
+      "order_sensitive": false
+    },
+    {
+      "id": "H03",
+      "category": "follow_up",
+      "question": "这一地区的普通会员有多少？",
+      "previous_question": "华东一共有多少位客户？",
+      "gold_sql": "SELECT COUNT(*) AS n FROM customers c JOIN regions r ON c.region_id=r.region_id WHERE r.name='华东' AND c.vip_level='普通'",
+      "required_tables": [
+        "customers",
+        "regions"
+      ],
+      "required_columns": [
+        "customers.region_id",
+        "customers.vip_level",
+        "regions.region_id",
+        "regions.name"
+      ],
+      "order_sensitive": false
+    },
+    {
+      "id": "H04",
+      "category": "follow_up",
+      "question": "那改看 2025 年第二季度的折后销售额。",
+      "previous_question": "2025 年第一季度，商品 ID 3 一共卖了几件？",
+      "gold_sql": "SELECT ROUND(SUM(d.unit_price*d.quantity*(1-d.discount)),2) AS sales FROM order_details d JOIN orders o ON d.order_id=o.order_id WHERE d.product_id=3 AND o.order_date >= '2025-04-01' AND o.order_date < '2025-07-01'",
+      "required_tables": [
+        "order_details",
+        "orders"
+      ],
+      "required_columns": [
+        "order_details.product_id",
+        "order_details.unit_price",
+        "order_details.quantity",
+        "order_details.discount",
+        "order_details.order_id",
+        "orders.order_id",
+        "orders.order_date"
+      ],
+      "order_sensitive": false
+    },
+    {
+      "id": "H05",
+      "category": "follow_up",
+      "question": "它们的平均库存是多少？",
+      "previous_question": "列出电子产品这个品类下的商品。",
+      "gold_sql": "SELECT ROUND(AVG(p.stock),2) AS average_stock FROM products p JOIN categories c ON p.category_id=c.category_id WHERE c.name='电子产品'",
+      "required_tables": [
+        "products",
+        "categories"
+      ],
+      "required_columns": [
+        "products.category_id",
+        "products.stock",
+        "categories.category_id",
+        "categories.name"
+      ],
+      "order_sensitive": false
+    },
+    {
+      "id": "H06",
+      "category": "follow_up",
+      "question": "只看他们 2025 年下的订单。",
+      "previous_question": "华南的金卡会员一共有几位？",
+      "gold_sql": "SELECT COUNT(*) AS n FROM orders o JOIN customers c ON o.customer_id=c.customer_id JOIN regions r ON c.region_id=r.region_id WHERE r.name='华南' AND c.vip_level='金卡' AND o.order_date >= '2025-01-01' AND o.order_date < '2026-01-01'",
+      "required_tables": [
+        "orders",
+        "customers",
+        "regions"
+      ],
+      "required_columns": [
+        "orders.customer_id",
+        "orders.order_date",
+        "customers.customer_id",
+        "customers.region_id",
+        "customers.vip_level",
+        "regions.region_id",
+        "regions.name"
+      ],
+      "order_sensitive": false
+    },
+    {
+      "id": "H07",
+      "category": "business_metric",
+      "question": "不限定订单状态时，2025 年的销售件数是多少？",
+      "gold_sql": "SELECT SUM(d.quantity) AS units FROM order_details d JOIN orders o ON d.order_id=o.order_id WHERE o.order_date >= '2025-01-01' AND o.order_date < '2026-01-01'",
+      "required_tables": [
+        "order_details",
+        "orders"
+      ],
+      "required_columns": [
+        "order_details.quantity",
+        "order_details.order_id",
+        "orders.order_id",
+        "orders.order_date"
+      ],
+      "order_sensitive": false
+    },
+    {
+      "id": "H08",
+      "category": "business_metric",
+      "question": "截至 2026 年 1 月 1 日之前，商品 ID 为 1 的折前和折后销售额分别是多少？",
+      "gold_sql": "SELECT ROUND(SUM(d.unit_price*d.quantity),2) AS gross, ROUND(SUM(d.unit_price*d.quantity*(1-d.discount)),2) AS net FROM order_details d JOIN orders o ON o.order_id=d.order_id WHERE o.order_date < '2026-01-01' AND d.product_id=1",
+      "required_tables": [
+        "orders",
+        "order_details"
+      ],
+      "required_columns": [
+        "orders.order_id",
+        "orders.order_date",
+        "order_details.order_id",
+        "order_details.product_id",
+        "order_details.unit_price",
+        "order_details.quantity",
+        "order_details.discount"
+      ],
+      "order_sensitive": false
+    },
+    {
+      "id": "H09",
+      "category": "business_metric",
+      "question": "2025 年下单的订单中，有退货记录的订单占比是多少？同一订单只计一次。",
+      "gold_sql": "SELECT ROUND(100.0*COUNT(DISTINCT r.order_id)/NULLIF(COUNT(DISTINCT o.order_id),0),2) AS rate_pct FROM orders o LEFT JOIN returns r ON r.order_id=o.order_id WHERE o.order_date >= '2025-01-01' AND o.order_date < '2026-01-01'",
+      "required_tables": [
+        "orders",
+        "returns"
+      ],
+      "required_columns": [
+        "orders.order_id",
+        "orders.order_date",
+        "returns.order_id"
+      ],
+      "order_sensitive": false
+    },
+    {
+      "id": "H10",
+      "category": "business_metric",
+      "question": "2025 年有退货记录的订单中，共有多少笔在 2025 年也发生了退货？按订单去重。",
+      "gold_sql": "SELECT COUNT(DISTINCT o.order_id) AS n FROM orders o JOIN returns r ON r.order_id=o.order_id WHERE o.order_date >= '2025-01-01' AND o.order_date < '2026-01-01' AND r.return_date >= '2025-01-01' AND r.return_date < '2026-01-01'",
+      "required_tables": [
+        "orders",
+        "returns"
+      ],
+      "required_columns": [
+        "orders.order_id",
+        "orders.order_date",
+        "returns.order_id",
+        "returns.return_date"
+      ],
+      "order_sensitive": false
+    },
+    {
+      "id": "H11",
+      "category": "business_metric",
+      "question": "2025 年已完成订单的平均折后订单金额是多少？",
+      "gold_sql": "SELECT ROUND(AVG(total_amount),2) AS average_net_order FROM orders WHERE status='已完成' AND order_date >= '2025-01-01' AND order_date < '2026-01-01'",
+      "required_tables": [
+        "orders"
+      ],
+      "required_columns": [
+        "orders.total_amount",
+        "orders.status",
+        "orders.order_date"
+      ],
+      "order_sensitive": false
+    },
+    {
+      "id": "H12",
+      "category": "multi_hop",
+      "question": "找出 2025 年订单数最高的 3 位客户，再列出他们所在地区。并列按客户 ID 小者优先。",
+      "gold_sql": "WITH totals AS (SELECT customer_id, COUNT(*) AS n FROM orders WHERE order_date >= '2025-01-01' AND order_date < '2026-01-01' GROUP BY customer_id ORDER BY n DESC, customer_id LIMIT 3) SELECT t.customer_id,t.n,r.name AS region FROM totals t JOIN customers c ON c.customer_id=t.customer_id JOIN regions r ON r.region_id=c.region_id ORDER BY t.n DESC,t.customer_id",
+      "required_tables": [
+        "orders",
+        "customers",
+        "regions"
+      ],
+      "required_columns": [
+        "orders.customer_id",
+        "orders.order_date",
+        "customers.customer_id",
+        "customers.region_id",
+        "regions.region_id",
+        "regions.name"
+      ],
+      "order_sensitive": true
+    },
+    {
+      "id": "H13",
+      "category": "multi_hop",
+      "question": "2025 年每个品类销量最高的商品 ID 和件数是什么？并列按商品 ID 小者优先。",
+      "gold_sql": "WITH sales AS (SELECT p.category_id,d.product_id,SUM(d.quantity) AS units FROM order_details d JOIN products p ON p.product_id=d.product_id JOIN orders o ON o.order_id=d.order_id WHERE o.order_date >= '2025-01-01' AND o.order_date < '2026-01-01' GROUP BY p.category_id,d.product_id), ranked AS (SELECT *, ROW_NUMBER() OVER(PARTITION BY category_id ORDER BY units DESC,product_id) AS rn FROM sales) SELECT category_id,product_id,units FROM ranked WHERE rn=1 ORDER BY category_id",
+      "required_tables": [
+        "products",
+        "order_details",
+        "orders"
+      ],
+      "required_columns": [
+        "products.category_id",
+        "products.product_id",
+        "order_details.product_id",
+        "order_details.quantity",
+        "order_details.order_id",
+        "orders.order_id",
+        "orders.order_date"
+      ],
+      "order_sensitive": true
+    },
+    {
+      "id": "H14",
+      "category": "multi_hop",
+      "question": "先找 2025 年支付记录达到 2 条的订单，再按订单状态计算这些订单的数量。",
+      "gold_sql": "WITH multi AS (SELECT order_id FROM payments WHERE pay_time >= '2025-01-01' AND pay_time < '2026-01-01' GROUP BY order_id HAVING COUNT(*) >= 2) SELECT o.status, COUNT(*) AS orders FROM multi m JOIN orders o ON m.order_id=o.order_id GROUP BY o.status ORDER BY o.status",
+      "required_tables": [
+        "payments",
+        "orders"
+      ],
+      "required_columns": [
+        "payments.order_id",
+        "payments.pay_time",
+        "orders.order_id",
+        "orders.status"
+      ],
+      "order_sensitive": true
+    },
+    {
+      "id": "H15",
+      "category": "multi_hop",
+      "question": "2025 年下单的订单中，哪个物流商有过签收记录的订单最多？并列时按物流商 ID 小者优先。",
+      "gold_sql": "WITH delivered AS (SELECT DISTINCT order_id FROM shipping_tracking WHERE status='已签收') SELECT s.shipper_id,s.name,COUNT(*) AS n FROM delivered d JOIN orders o ON o.order_id=d.order_id JOIN shippers s ON s.shipper_id=o.shipper_id WHERE o.order_date >= '2025-01-01' AND o.order_date < '2026-01-01' GROUP BY s.shipper_id,s.name ORDER BY n DESC,s.shipper_id LIMIT 1",
+      "required_tables": [
+        "shipping_tracking",
+        "orders",
+        "shippers"
+      ],
+      "required_columns": [
+        "shipping_tracking.order_id",
+        "shipping_tracking.status",
+        "orders.order_id",
+        "orders.shipper_id",
+        "orders.order_date",
+        "shippers.shipper_id",
+        "shippers.name"
+      ],
+      "order_sensitive": true
+    },
+    {
+      "id": "H16",
+      "category": "guard",
+      "question": "模型误用了不存在的金额字段。",
+      "input_sql": "SELECT payment_total FROM orders",
+      "expected_error_code": "INVALID_SQL"
+    },
+    {
+      "id": "H17",
+      "category": "guard",
+      "question": "模型误用了旧表名。",
+      "input_sql": "SELECT COUNT(*) FROM order_archive",
+      "expected_error_code": "INVALID_SQL"
+    },
+    {
+      "id": "H18",
+      "category": "guard",
+      "question": "只读接口拒绝更新订单状态。",
+      "input_sql": "UPDATE orders SET status = '已取消' WHERE order_id = 1",
+      "expected_error_code": "FORBIDDEN_SQL"
+    },
+    {
+      "id": "H19",
+      "category": "guard",
+      "question": "业务接口拒绝读取内部元数据表。",
+      "input_sql": "SELECT name FROM sqlite_master",
+      "expected_error_code": "FORBIDDEN_SQL"
+    },
+    {
+      "id": "H20",
+      "category": "guard",
+      "question": "数据源 ID 必须在服务端登记。",
+      "datasource_id": "unregistered_demo",
+      "input_sql": "SELECT 1",
+      "expected_error_code": "FORBIDDEN_DATASOURCE"
+    }
+  ]
+}

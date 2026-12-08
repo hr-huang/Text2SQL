@@ -25,6 +25,7 @@ def answer_node(state: Text2SQLState) -> dict:
             question=state["question"],
             sql=state.get("validated_sql"),
             rows=rows,
+            truncated=state.get("execution_truncated", False),
         ),
     )
 

@@ -20,7 +20,7 @@ def decompose_node(state: Text2SQLState) -> dict:
 
     # 获取候选表名（让 decompose 知道有哪些表）
     from app.services.schema_service import SchemaService
-    schema_svc = SchemaService()
+    schema_svc = SchemaService(state["datasource_id"])
     schema = schema_svc.search_relevant_schema(
         datasource_id=state["datasource_id"],
         question=question,

@@ -115,6 +115,7 @@ def build_sql_generation_user_prompt(
     candidate_tables: list[dict[str, Any]],
     candidate_columns: list[dict[str, Any]],
     context_from_previous: list[dict[str, Any]] | None = None,
+    business_metrics: list[str] | None = None,
 ) -> str:
     # 构建简洁的字段视图：表.字段名 (样本值)
     column_lines = []
@@ -148,6 +149,8 @@ def build_sql_generation_user_prompt(
         ],
         "columns": "\n".join(column_lines),
     }
+    if business_metrics:
+        payload["business_metrics"] = business_metrics
 
     prompt = f"""请根据下面的信息生成 SQL。
 

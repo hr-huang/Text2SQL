@@ -5,6 +5,11 @@ from typing import Any, Optional, TypedDict
 
 class Text2SQLState(TypedDict, total=False):
     trace_id: str
+    task_id: str
+    original_question: str
+    conversation_context: list[dict[str, Any]]
+    context_tokens: int
+    route_variant: str
 
     user_id: str
     question: str
@@ -39,6 +44,8 @@ class Text2SQLState(TypedDict, total=False):
     candidate_tables: list[dict[str, Any]]
     candidate_columns: list[dict[str, Any]]
     candidate_relationships: list[dict[str, Any]]
+    schema_version: str
+    retrieval_mode: str
 
     # SQL 生成结果
     generated_sql: Optional[str]
@@ -48,6 +55,7 @@ class Text2SQLState(TypedDict, total=False):
     sql_review_passed: bool
     sql_review_issues: list[str]
     sql_review_confidence: float
+    review_reason: str | None
 
     # Self-reflection 自评结果
     self_reflection: dict[str, Any]
@@ -58,11 +66,14 @@ class Text2SQLState(TypedDict, total=False):
     # SQL 校验结果
     validated_sql: Optional[str]
     sql_validation_error: Optional[str]
+    sql_validation_error_code: str | None
     sql_validation_warnings: list[str]
 
     # SQL 执行结果
     execution_result: list[dict[str, Any]]
     execution_error: Optional[str]
+    execution_error_code: str | None
+    execution_truncated: bool
 
     # SQL 修复结果
     repair_attempts: int

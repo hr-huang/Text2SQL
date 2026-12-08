@@ -1,4 +1,5 @@
 """ReAct SQL Repair Agent — 基于 OpenAI Function Calling 的工具调度"""
+from contextlib import ExitStack
 from typing import Any
 
 from app.prompts.sql_repair_prompt import (
@@ -6,8 +7,8 @@ from app.prompts.sql_repair_prompt import (
     build_sql_repair_user_prompt,
 )
 from app.services.llm_service import LLMService
-from app.tools.schema_lookup_tool import SchemaLookupTool
-from app.tools.execute_sql_tool import ExecuteSQLTool
+from app.mcp.client import connect_tools
+from app.services.db_service import REPAIRABLE_SQL_ERRORS
 
 
 # ── Function Calling 工具定义 ──
@@ -78,22 +79,12 @@ REPAIR_TOOLS = [
 
 
 class ReactSQLRepairAgent:
-    """基于 Function Calling 的 ReAct SQL 修复 Agent。
-
-    与旧版区别：不再让 LLM 返回 {"action":"xxx"} 字符串再 if-else 匹配，
-    而是通过 OpenAI 原生 Function Calling 让 LLM 直接选择工具并生成参数。
-    工具名不会拼错、参数 schema 被 API 层校验。
-    """
+    """Run a single bounded repair loop with schema and query tools over MCP."""
 
     def __init__(self, max_execute_attempts: int = 3, max_total_calls: int = 10):
         self.llm = LLMService()
-        self.max_execute_attempts = max_execute_attempts
-        self.max_total_calls = max_total_calls  # 兜底：所有工具调用总数上限
-
-        self.tools = {
-            "schema_lookup": SchemaLookupTool(),
-            "execute_sql": ExecuteSQLTool(),
-        }
+        self.max_execute_attempts = min(max_execute_attempts, 3)
+        self.max_total_calls = max_total_calls
 
     def run(
         self,
@@ -107,118 +98,70 @@ class ReactSQLRepairAgent:
         current_sql = failed_sql
         last_error = error_message
         execute_attempts = 0
-        total_calls = 0
         observations: list[dict[str, Any]] = []
-
-        while execute_attempts < self.max_execute_attempts and total_calls < self.max_total_calls:
-            total_calls += 1
-            # ① LLM 通过 Function Calling 选择下一步
-            decision = self.llm.generate_with_tools(
-                system_prompt=SQL_REPAIR_SYSTEM_PROMPT,
-                user_prompt=build_sql_repair_user_prompt(
-                    question=question,
-                    datasource_id=datasource_id,
-                    current_sql=current_sql,
-                    last_error=last_error,
-                    candidate_tables=candidate_tables,
-                    candidate_columns=candidate_columns,
-                    observations=observations,
-                    execute_attempts=execute_attempts,
-                ),
-                tools=REPAIR_TOOLS,
-                tool_choice="auto",
-            )
-
-            tool_name = decision.get("tool_name")
-            args = decision.get("arguments", {})
-
-            if not tool_name:
-                # LLM 没选工具（可能返回了纯文本），重试
-                last_error = f"LLM 未选择工具，回复: {decision.get('content', '')[:200]}"
-                continue
-
-            # ② 执行选中的工具
-            if tool_name == "schema_lookup":
-                table_name = args.get("table_name")
-                if not table_name:
-                    observations.append({"tool": tool_name, "error": "缺少 table_name"})
-                    last_error = "schema_lookup 缺少 table_name"
-                    continue
-
-                result = self.tools["schema_lookup"].run(
-                    datasource_id=datasource_id, table_name=table_name
+        outcome = {
+            "success": False, "sql": None, "rows": [], "truncated": False,
+            "error_code": "INVALID_SQL", "error": last_error, "repair_attempts": 0,
+        }
+        with ExitStack() as stack:
+            client = None
+            for _ in range(self.max_total_calls):
+                decision = self.llm.generate_with_tools(
+                    system_prompt=SQL_REPAIR_SYSTEM_PROMPT,
+                    user_prompt=build_sql_repair_user_prompt(
+                        question=question, datasource_id=datasource_id,
+                        current_sql=current_sql, last_error=last_error,
+                        candidate_tables=candidate_tables, candidate_columns=candidate_columns,
+                        observations=observations, execute_attempts=execute_attempts,
+                    ),
+                    tools=REPAIR_TOOLS,
                 )
-                observations.append({
-                    "tool": tool_name,
-                    "args": args,
-                    "result": result,
-                })
-
-            elif tool_name == "rewrite_sql":
-                new_sql = args.get("sql")
-                if not new_sql:
-                    observations.append({"tool": tool_name, "error": "缺少 sql"})
-                    last_error = "rewrite_sql 缺少 sql"
+                name = decision.get("tool_name")
+                args = decision.get("arguments", {})
+                if name == "give_up":
+                    return {**outcome, "error": "无法修复这条 SQL。", "repair_attempts": execute_attempts}
+                if name == "rewrite_sql" and isinstance(args.get("sql"), str) and args["sql"].strip():
+                    current_sql = args["sql"]
+                    observations.append({"tool": name, "result": "已更新待验证 SQL"})
                     continue
-
-                current_sql = new_sql
-                observations.append({
-                    "tool": tool_name,
-                    "args": args,
-                    "result": {"current_sql": current_sql},
+                if name not in {"schema_lookup", "execute_sql"}:
+                    last_error = "工具名或参数无效，请选择已提供的工具。"
+                    continue
+                if name == "schema_lookup" and not isinstance(args.get("table_name"), str):
+                    last_error = "schema_lookup 需要字符串 table_name。"
+                    continue
+                if name == "execute_sql" and not current_sql.strip():
+                    last_error = "请先用 rewrite_sql 生成有效查询。"
+                    continue
+                if client is None:
+                    client = stack.enter_context(connect_tools())
+                if name == "schema_lookup":
+                    result = client.call("get_schema", {
+                        "datasource_id": datasource_id, "table_names": [args["table_name"]],
+                    })
+                    # A nonexistent schema hint may be a typo; it never grants access.
+                    if result.get("error_code") not in {None, "FORBIDDEN_SQL", "INVALID_ARGUMENT"}:
+                        return {**outcome, "error": result["error"], "error_code": result["error_code"],
+                                "repair_attempts": execute_attempts}
+                    observations.append({
+                        "tool": name, "result": result.get("tables") or result.get("error"),
+                    })
+                    continue
+                result = client.call("execute_readonly_sql", {
+                    "datasource_id": datasource_id, "sql": current_sql, "max_rows": 500,
                 })
-
-            elif tool_name == "execute_sql":
-                result = self.tools["execute_sql"].run(
-                    datasource_id=datasource_id,
-                    sql=current_sql,
-                    candidate_tables=candidate_tables,
-                    candidate_columns=candidate_columns,
-                    max_rows=500,
-                )
                 execute_attempts += 1
-                observations.append({
-                    "tool": tool_name,
-                    "args": {"sql": current_sql},
-                    "result": result,
-                })
-
                 if result["success"]:
                     return {
-                        "success": True,
-                        "sql": result["validated_sql"],
-                        "rows": result["rows"],
-                        "error": None,
+                        "success": True, "sql": result["validated_sql"], "rows": result["rows"],
+                        "truncated": result["truncated"], "error": None, "error_code": None,
                         "repair_attempts": execute_attempts,
-                        "observations": observations,
                     }
-                last_error = result["error"]
-
-            elif tool_name == "give_up":
-                reason = args.get("reason", "Agent 判断无法修复")
-                observations.append({
-                    "tool": tool_name,
-                    "args": args,
-                    "result": reason,
-                })
-                return {
-                    "success": False,
-                    "sql": current_sql,
-                    "rows": [],
-                    "error": reason,
-                    "repair_attempts": execute_attempts,
-                    "observations": observations,
-                }
-
-            else:
-                observations.append({"tool": tool_name, "error": f"未知工具: {tool_name}"})
-                last_error = f"调用了未知工具: {tool_name}"
-
-        return {
-            "success": False,
-            "sql": current_sql,
-            "rows": [],
-            "error": f"达到最大修复次数 {self.max_execute_attempts}，仍未成功",
-            "repair_attempts": execute_attempts,
-            "observations": observations,
-        }
+                last_error = result.get("error") or "此 SQL 无法执行。"
+                error_code = result.get("error_code") or "INVALID_SQL"
+                observations.append({"tool": name, "error": last_error, "error_code": error_code})
+                if error_code not in REPAIRABLE_SQL_ERRORS or execute_attempts >= self.max_execute_attempts:
+                    return {**outcome, "error": last_error, "error_code": error_code,
+                            "repair_attempts": execute_attempts}
+        return {**outcome, "error": "SQL 修复预算已耗尽。", "error_code": "BUDGET_EXCEEDED",
+                "repair_attempts": execute_attempts}

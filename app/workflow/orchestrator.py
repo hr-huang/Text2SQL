@@ -80,20 +80,30 @@ def _run_step(state: Text2SQLState) -> Text2SQLState:
 def _dependency_context(dependency: dict, budget: int) -> dict:
     sql = dependency.get("sql") or ""
     context = {"step": dependency["sub_id"], "question": dependency["question"][:60]}
-    if estimate_tokens(compact_json(sql)) <= max(0, budget - 310):
-        context["sql"] = sql
+    if sql and estimate_tokens(compact_json({**context, "sql": sql})) <= max(0, budget - 300):
+        context = {**context, "sql": sql}
     remaining = budget - estimate_tokens(compact_json(context)) - 85
     preview = preview_rows(dependency["rows"], remaining, truncated=dependency["truncated"])
     context["truncated"] = preview["truncated"]
     context["result_summary"] = compact_json(preview)
+    if context["truncated"] and sql and "sql" not in context:
+        # 依赖结果不完整：尽量附带前置 SQL，让下游按口径重建完整集合。
+        # SQL 必须和整个 context JSON 一起计量，预览清空后仍超限就只能退回截断标记。
+        candidate = {
+            **context, "sql": sql,
+            "truncated": True, "result_summary": compact_json(preview_rows([], 0, truncated=True)),
+        }
+        if estimate_tokens(compact_json(candidate)) <= budget:
+            context = candidate
     if estimate_tokens(compact_json(context)) > budget:
-        preview = preview_rows(dependency["rows"], 0, truncated=True)
+        preview = preview_rows([], 0, truncated=True)
         context.update(truncated=True, result_summary=compact_json(preview))
     return context
 
 
 def orchestrator_node(state: Text2SQLState) -> dict:
     ordered = _topological_sort(state.get("sub_questions", []))
+    final_id = ordered[-1]["id"] if ordered else None
     sub_results: dict[int, dict] = {}
     traces = list(state.get("debug_trace", []))
     for step in ordered:
@@ -108,6 +118,9 @@ def orchestrator_node(state: Text2SQLState) -> dict:
             continue
         budget = context_budget() // max(1, len(dependencies))
         previous = [_dependency_context(dep, budget) for dep in dependencies]
+        if number == final_id:
+            # 最后一步的结果就是最终答案，必须按原问题的答案形状输出。
+            previous.append({"role": "final_answer", "original_question": state["question"][:400]})
         result = _run_step({
             **state, "question": step["question"], "context_from_previous": previous,
             "debug_trace": [],

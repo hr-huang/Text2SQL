@@ -18,16 +18,25 @@ SQL_GENERATION_SYSTEM_PROMPT = """
 2. 禁止 SELECT *，必须明确列出需要的字段。
 3. 只返回用户问题中真正需要的列。不要多返回无关列。
 4. 禁止生成 INSERT、UPDATE、DELETE、DROP、ALTER、TRUNCATE、CREATE。
-5. 涉及排名、最高、TopN 必须加 ORDER BY + LIMIT。
+5. 全局排名、最高、TopN 要用 ORDER BY + LIMIT；组内排名按第 12 条处理。
 6. 涉及时间范围必须加时间过滤条件。
-7. 先确定是数记录还是数业务实体。主表一行代表一个实体时用 COUNT(*)；关联后的订单数、
-   客户数等用对应业务 ID 去重。平均值、总额依照问题指定的数据粒度聚合。
+7. 先确定是数记录还是数业务实体。主表一行代表一个实体时用 COUNT(*)；在明细关联中
+   同一订单或客户可能重复时，用对应业务 ID 去重（COUNT(DISTINCT 业务ID)）。
+   平均值、总额按问题指定的粒度聚合：不要在聚合子查询里加 DISTINCT 或额外分组去改变均值/
+   总额的统计粒度；只有问题明确要求“去重实体”时才去重。
 8. GROUP BY 的字段必须和 SELECT 中的非聚合字段一致。
 9. JOIN 时优先用 INNER JOIN，除非用户明确需要包含无关联数据的行。
 10. 区分订单与支付记录。统计各支付方式的成交订单数时，对成功付款的 order_id 去重，
     按该方式汇总成功付款金额。用户明确指定了支付状态时用指定口径。
 11. 订单状态枚举：待付款/已付款/已发货/已完成/已取消/已退货。
-12. 只输出 JSON，不要输出 Markdown。
+12. 输出形状必须匹配原问题明确要求的答案形状：问题问“每个 X 的某项指标”时结果一行对应一个 X；
+    问题问“每个 X 的 Y/集合”且要求整体汇总时，每个 X 只保留一行并把 Y 合并到一个聚合列
+    （如 GROUP_CONCAT）；但问题问的是 X 与 Y 的关系明细（如“X 的订单主要来自哪些城市”）时，
+    保持关系明细行，不要强行折叠成单列；问题要求“每个 X 的前 N / 主要 Y”时，用窗口函数
+    （ROW_NUMBER/RANK）或组内排序，只有明确给出 N 时才限制每组行数。
+13. 只返回问题要求的列，不多不少：问题问到的每个指标、分组维度都要有对应列，
+    但不要额外附加问题没问的列，也不要改变问题要求的排序口径。
+14. 只输出 JSON，不要输出 Markdown。
 
 ═══════════════════════════════════
 Few-shot 示例（模仿这种风格）
@@ -162,33 +171,53 @@ def build_sql_generation_user_prompt(
 
     # 如果有前序步骤的上下文，追加到 prompt 中
     if context_from_previous:
-        ctx_lines = []
-        for ctx in context_from_previous:
-            if ctx.get("status") == "failed":
-                ctx_lines.append(
-                    f"步骤{ctx['step']}: 执行失败 ({ctx.get('error', '未知错误')})"
-                    f" — 如果此步骤是你当前查询的前置依赖，请在 WHERE 条件中留占位符并说明"
-                )
-            else:
-                ctx_lines.append(
-                    f"步骤{ctx['step']} ({ctx.get('question', '')}):\n"
-                    f"  SQL: {ctx.get('sql', '')}\n"
-                    f"  结果预览: {ctx.get('result_summary', '')}\n"
-                    f"  预览完整: {'否' if ctx.get('truncated') else '是'}"
-                )
-        prompt += (
-            "\n═══════════════════════════════════\n"
-            "前置步骤已执行完毕，结果如下：\n"
-            + "\n".join(ctx_lines) + "\n\n"
-            "【强制要求】本步骤是上述步骤的后续，你必须用前置结果的数据来约束本查询：\n"
-            "  - 若前置结果给出的是 ID 集合（如 Top10 客户ID、Top3 品类ID），"
-            "必须用 WHERE 某表.某ID IN (...) 把查询限定在这些 ID 上；\n"
-            "  - 若前置结果给出的是阈值/数值，必须用它做过滤或比较；\n"
-            "  - 只有预览完整时才用它枚举实体。预览截断时，根据前置 SQL 的筛选与分组口径"
-            "在 CTE 或子查询中重建集合，保留明确的业务排名上限；\n"
-            "  - 严禁忽略前置结果而返回全量数据——那样本步骤就失去意义。\n"
-            "如果前置步骤已失败，请生成你能生成的最佳 SQL，并在 reason 中注明受限之处。"
+        dependencies = [ctx for ctx in context_from_previous if ctx.get("role") != "final_answer"]
+        final_step = next(
+            (ctx for ctx in context_from_previous if ctx.get("role") == "final_answer"), None
         )
+        if dependencies:
+            ctx_lines = []
+            for ctx in dependencies:
+                if ctx.get("status") == "failed":
+                    ctx_lines.append(
+                        f"步骤{ctx['step']}: 执行失败 ({ctx.get('error', '未知错误')})"
+                        f" — 如果此步骤是你当前查询的前置依赖，请在 WHERE 条件中留占位符并说明"
+                    )
+                else:
+                    ctx_lines.append(
+                        f"步骤{ctx['step']} ({ctx.get('question', '')}):\n"
+                        f"  SQL: {ctx.get('sql', '')}\n"
+                        f"  结果预览: {ctx.get('result_summary', '')}\n"
+                        f"  预览完整: {'否' if ctx.get('truncated') else '是'}"
+                    )
+            prompt += (
+                "\n═══════════════════════════════════\n"
+                "前置步骤已执行完毕，结果如下：\n"
+                + "\n".join(ctx_lines) + "\n\n"
+                "【强制要求】本步骤是上述步骤的后续，你必须用前置结果的数据来约束本查询：\n"
+                "  - 若前置结果给出的是 ID 集合（如 Top10 客户ID、Top3 品类ID），"
+                "必须用 WHERE 某表.某ID IN (...) 把查询限定在这些 ID 上；\n"
+                "  - 若前置结果给出的是阈值/数值，必须用它做过滤或比较；\n"
+                "  - 只有预览完整（预览完整=是）时才用它枚举实体。预览标记为不完整（预览完整=否）时，"
+                "绝不能只用预览里的部分 ID/取值做 IN 过滤，必须依据前置 SQL 的筛选、分组与排序口径"
+                "在 CTE 或子查询中重建完整集合（保留明确的业务排名上限），使本步骤覆盖全部依赖结果；\n"
+                "  - 严禁忽略前置结果而返回全量数据——那样本步骤就失去意义。\n"
+                "如果前置步骤已失败，请生成你能生成的最佳 SQL，并在 reason 中注明受限之处。"
+            )
+        if final_step:
+            prompt += (
+                "\n═══════════════════════════════════\n"
+                "这是多跳查询的最后一步，本步骤结果就是交付给用户的最终答案。"
+                f"原问题：{final_step.get('original_question', '')}\n"
+                "【强制要求】最终结果必须严格匹配原问题明确要求的答案形状：\n"
+                "  - 每行对应一个原问题要统计的主体对象；\n"
+                "  - 若原问题问“每个 X 的 Y/集合”且要求整体汇总，每个 X 只保留一行，把 Y 合并到一个"
+                "聚合列（如 GROUP_CONCAT）；但原问题要的是 X 与 Y 的关系明细时，保持关系明细行，"
+                "不要强行折叠成单列；\n"
+                "  - 若原问题要求“每个 X 的前 N / 主要 Y”，用窗口函数（ROW_NUMBER/RANK）或组内排序"
+                "取前 N，不要用笼统的全局 LIMIT 截断；\n"
+                "  - 列必须覆盖原问题要求的全部指标与分组维度，并沿用原问题的排序口径。"
+            )
 
     prompt += """
 

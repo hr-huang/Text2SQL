@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -22,8 +22,11 @@ class V1Graph:
             raise ServiceError("LEGACY_EXIT", "V1 评测子进程退出。")
         reply = json.loads(line)
         if reply.get("error"):
-            if reply.get("status") in PROVIDER_BLOCKS:
-                raise ServiceError(*PROVIDER_BLOCKS[reply["status"]])
+            status = reply.get("status") or 0
+            if status in PROVIDER_BLOCKS:
+                raise ServiceError(*PROVIDER_BLOCKS[status])
+            if reply["error"] in {"APIConnectionError", "APITimeoutError"} or status in {408, 429} or status >= 500:
+                raise ServiceError("MODEL_UNAVAILABLE", "V1 模型服务暂不可用。")
             raise ServiceError("LEGACY_GRAPH_ERROR", "V1 Graph 执行失败。")
         return reply["result"]
 
@@ -42,7 +45,8 @@ def open_v1(repo: Path, python: Path | None, cache_dir: Path, *, warm: bool = Fa
                 raise ServiceError("LEGACY_EXIT", "V1 评测进程启动失败。")
             yield V1Graph(process)
         finally:
-            process.stdin.close()
+            with suppress(OSError):
+                process.stdin.close()
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:

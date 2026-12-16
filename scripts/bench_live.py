@@ -15,6 +15,13 @@ from threading import Event, Lock, local
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from scripts.pi_magpie import configure as configure_pi_provider, disable_repo_dotenv
+
+# Keep the historical repo .env (old provider, proxy and credential) out of the
+# process before app.services.llm_service calls load_dotenv at import below.
+if "--pi-magpie" in sys.argv:
+    disable_repo_dotenv()
+
 from app.services.datasources import get_datasource
 from app.services.llm_service import LLMService, PROVIDER_BLOCKS
 from app.workflow.graph import compile_graph
@@ -50,6 +57,9 @@ def main():
     parser.add_argument("--variants", nargs="+", choices=("v1", *ROUTE_VARIANTS), default=["v1", "optimized"])
     parser.add_argument("--v1-checkout", type=Path)
     parser.add_argument("--v1-python", type=Path)
+    parser.add_argument("--pi-magpie", action="store_true",
+                        help="Resolve the model endpoint from Pi's local agent config instead of the repo .env.")
+    parser.add_argument("--model", help="Override the model id resolved from Pi's config; requires --pi-magpie.")
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--start-round", type=int, default=1)
@@ -67,6 +77,13 @@ def main():
     os.environ["RAG_MODE"] = "full"
     os.environ["SILICONFLOW_API_KEY"] = ""
     os.environ["LLM_THINKING"] = "disabled"
+    provider = None
+    if args.pi_magpie:
+        resolved = configure_pi_provider(model=args.model)
+        provider = resolved["provider"]
+        print(f"live model {resolved['model']} via {resolved['base_url']} ({provider})", flush=True)
+    elif args.model:
+        parser.error("--model requires --pi-magpie")
     dataset_path = EVAL_PATH if args.dataset == "original" else HOLDOUT_PATH
     content = json.loads(dataset_path.read_text(encoding="utf-8"))
     questions = content["questions"] if args.dataset == "original" else [
@@ -79,7 +96,8 @@ def main():
         parser.error("No matching questions")
     source = get_datasource("ecommerce_db")
     identity = {
-        "mode": "live_chat_full_schema", "model": LLMService().model, "thinking": "disabled",
+        "mode": "live_chat_full_schema", "model": LLMService().model, "provider": provider,
+        "thinking_request": {"type": "disabled"},
         "database_sha256": digest(source.database), "catalog_sha256": digest(source.catalog),
         "dataset": args.dataset, "dataset_sha256": digest(dataset_path), "worker_per_version": args.jobs,
         "judge_preset": args.judge_preset, "v2_head": subprocess.check_output(
@@ -104,7 +122,8 @@ def main():
             parser.error("Existing journal has a different configuration or source revision")
         data = {(entry["variant"], entry["round"], entry["id"]): entry for entry in records}
     provider_blocks = {code for code, _ in PROVIDER_BLOCKS.values()}
-    completed = {key for key, entry in data.items() if entry["error"] not in provider_blocks}
+    retryable = provider_blocks | {"MODEL_UNAVAILABLE"}
+    completed = {key for key, entry in data.items() if entry["error"] not in retryable}
     work = [(variant, no, q) for no in range(args.start_round, args.start_round + args.rounds)
             for q in questions for variant in args.variants if (variant, no, q["id"]) not in completed]
     v1_lane = local()
@@ -143,18 +162,22 @@ def main():
                        for variant, no, q in work]
             start = len(data)
             count = start
-            for future in as_completed(futures):
-                entry = future.result()
-                if entry is None:
-                    continue
-                count += 1
-                key = (entry["variant"], entry["round"], entry["id"])
-                data[key] = entry
-                out.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                out.flush()
-                if count == start + 1 or count % 10 == 0:
-                    print(f"{count}/{start+len(work)} finished ({entry['variant']} {entry['id']} {entry['status']})",
-                          flush=True)
+            try:
+                for future in as_completed(futures):
+                    entry = future.result()
+                    if entry is None:
+                        continue
+                    count += 1
+                    key = (entry["variant"], entry["round"], entry["id"])
+                    data[key] = entry
+                    out.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    out.flush()
+                    if count == start + 1 or count % 10 == 0:
+                        print(f"{count}/{start+len(work)} finished ({entry['variant']} {entry['id']} {entry['status']})",
+                              flush=True)
+            except KeyboardInterrupt:
+                halted.set()
+                raise
     rows = [row for (variant, no, qid), row in data.items()
             if variant in args.variants and args.start_round <= no < args.start_round + args.rounds
             and qid in {q["id"] for q in questions}]
@@ -166,12 +189,14 @@ def main():
             by_difficulty[difficulty] = group_summary(group) if group else {"cases": 0}
         summary[variant] = by_difficulty
     stopped = sorted({r["error"] for r in rows if r["error"] in provider_blocks})
+    expected = len(questions) * len(args.variants) * args.rounds
+    unavailable = sum(r["error"] == "MODEL_UNAVAILABLE" for r in rows)
     args.output.write_text(json.dumps({"configuration": identity, "summary": summary, "results": rows,
-                                      "expected_cases": len(questions) * len(args.variants) * args.rounds,
-                                      "provider_blocks": stopped},
+                                      "expected_cases": expected, "provider_blocks": stopped,
+                                      "temporarily_unavailable_cases": unavailable},
                                       ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    if stopped:
+    if stopped or unavailable or len(rows) != expected:
         raise SystemExit(2)
 
 

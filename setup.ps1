@@ -29,7 +29,11 @@ function Install-ProjectUv {
         Write-Host "Downloading uv $version for $architecture"
         $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue
         if ($curl) {
-            & $curl.Source -fsSL --retry 2 --connect-timeout 20 --max-time 300 $platform.Wheel -o $archiveFile
+            # Retry the remaining bytes if a slow connection interrupts the download.
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                & $curl.Source -fsSL --continue-at - --connect-timeout 20 --max-time 300 $platform.Wheel -o $archiveFile
+                if ($LASTEXITCODE -eq 0) { break }
+            }
             if ($LASTEXITCODE -ne 0) { throw "uv download failed with exit code $LASTEXITCODE." }
         }
         else {
